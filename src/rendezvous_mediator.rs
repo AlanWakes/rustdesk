@@ -314,7 +314,9 @@ impl RendezvousMediator {
 
     pub async fn start_all() {
         crate::test_nat_type();
-        if config::is_outgoing_only() {
+        // Controller-only Android has no incoming rendezvous registration, direct
+        // listener or LAN listening, even if a local option is changed.
+        if cfg!(target_os = "android") || config::is_outgoing_only() {
             loop {
                 sleep(1.).await;
             }

@@ -1778,8 +1778,11 @@ pub fn session_new_rdp(session_id: SessionID) {
 }
 
 pub fn session_request_voice_call(session_id: SessionID) {
-    if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.request_voice_call();
+    // The controller-only Android build has no local microphone access.
+    if !cfg!(target_os = "android") {
+        if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+            session.request_voice_call();
+        }
     }
 }
 
@@ -2222,12 +2225,7 @@ pub fn main_stop_service() {
 }
 
 pub fn main_start_service() {
-    #[cfg(target_os = "android")]
-    {
-        config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-    }
+    // Controller-only Android builds cannot start a receiving service.
 }
 
 pub fn main_update_temporary_password() {
@@ -2572,7 +2570,7 @@ pub fn is_incoming_only() -> SyncReturn<bool> {
 }
 
 pub fn is_outgoing_only() -> SyncReturn<bool> {
-    SyncReturn(config::is_outgoing_only())
+    SyncReturn(cfg!(target_os = "android") || config::is_outgoing_only())
 }
 
 pub fn is_custom_client() -> SyncReturn<bool> {
@@ -3086,8 +3084,6 @@ pub mod server_side {
         JNIEnv,
     };
 
-    use crate::start_server;
-
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_startServer(
         env: JNIEnv,
@@ -3114,15 +3110,12 @@ pub mod server_side {
                 crate::read_custom_client(&custom_client_config);
             }
         }
-        std::thread::spawn(move || start_server(true));
+        // The Android controller-only client never starts its receiving server.
     }
 
     #[no_mangle]
     pub unsafe extern "system" fn Java_ffi_FFI_startService(_env: JNIEnv, _class: JClass) {
-        log::debug!("startService from jvm");
-        config::Config::set_option("stop-service".into(), "".into());
-        crate::rendezvous_mediator::reset_needs_deploy_notification();
-        crate::rendezvous_mediator::RendezvousMediator::restart();
+        log::warn!("Ignoring receiving service start in Android controller-only client");
     }
 
     #[no_mangle]

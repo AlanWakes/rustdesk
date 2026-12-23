@@ -618,6 +618,10 @@ class ChatModel with ChangeNotifier {
   }
 
   void onVoiceCallStarted() {
+    if (isAndroid && bind.isOutgoingOnly()) {
+      closeVoiceCall();
+      return;
+    }
     _voiceCallStatus.value = VoiceCallStatus.connected;
     if (isAndroid) {
       parent.target?.invokeMethod("on_voice_call_started");
