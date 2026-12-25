@@ -1,8 +1,8 @@
-name: Controller Only Android ARM64
+name: Controller Only Android ARM64 - Alpha 3
 on:
   push:
     branches:
-      - experiment/controller-only
+      - experiment/controller-only-alpha3
   workflow_dispatch:
 
 permissions:
@@ -205,9 +205,19 @@ jobs:
             ;;
           esac
 
-      - name: Run Android trackpad regression tests
+      - name: Run native touchpad contact routing tests
+        shell: bash
+        run: |
+          TEST_OUT="$(mktemp -d)"
+          javac -source 8 -target 8 -d "$TEST_OUT" \
+            flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadContactRouter.java \
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadContactRouterTest.java
+          java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadContactRouterTest
+          rm -rf "$TEST_OUT"
+
+      - name: Run Android trackpad and cursor regression tests
         working-directory: flutter
-        run: flutter test test/android_trackpad_pan_test.dart
+        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart
 
       - name: Build rustdesk
         shell: bash
@@ -276,15 +286,15 @@ jobs:
             echo "::error::Controller-only APK contains a host component or host-only permission"
             exit 1
           fi
-          mv "$APK" rustdesk-controller-only-1.5.5-alpha2-arm64.apk
-          sha256sum rustdesk-controller-only-1.5.5-alpha2-arm64.apk > SHA256SUMS.txt
+          mv "$APK" rustdesk-controller-only-1.5.5-alpha3-arm64.apk
+          sha256sum rustdesk-controller-only-1.5.5-alpha3-arm64.apk > SHA256SUMS.txt
 
       - name: Upload test APK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-controller-only-alpha2-arm64
+          name: rustdesk-controller-only-alpha3-arm64
           path: |
-            rustdesk-controller-only-1.5.5-alpha2-arm64.apk
+            rustdesk-controller-only-1.5.5-alpha3-arm64.apk
             SHA256SUMS.txt
             apk-badging.txt
             apk-manifest.txt

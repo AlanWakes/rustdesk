@@ -98,7 +98,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
-        val hover = normalizeTouchpadHover(event) ?: return super.dispatchGenericMotionEvent(event)
+        val hover = normalizeTouchpadHover(event)
+        if (isVirtualMouseFinger(event) && Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
+            Log.d("RustDeskTouchpad", "genericAction=${event.actionMasked} gesture=${touchpadGesture(event)} buttons=${event.buttonState} normalized=${hover != null}")
+        }
+        if (hover == null) return super.dispatchGenericMotionEvent(event)
         return try {
             super.dispatchGenericMotionEvent(hover)
         } finally {
@@ -106,13 +110,67 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private val touchpadContacts = mutableMapOf<Int, TouchpadContactRouter>()
+
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
-        val mouseEvent = normalizeTouchpadPress(event) ?: return super.dispatchTouchEvent(event)
-        return try {
-            super.dispatchTouchEvent(mouseEvent)
-        } finally {
-            mouseEvent.recycle()
+        if (!isTouchpadContact(event)) {
+            if (isVirtualMouseFinger(event) && Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
+                Log.d("RustDeskTouchpad", "unmatchedContact action=${event.actionMasked} gesture=${touchpadGesture(event)} buttons=${event.buttonState}")
+            }
+            return super.dispatchTouchEvent(event)
         }
+        val action = touchpadContactAction(event) ?: return super.dispatchTouchEvent(event)
+        val router = touchpadContacts.getOrPut(event.deviceId) { TouchpadContactRouter() }
+        val gesture = touchpadGesture(event)
+        val routes = router.route(action, gesture, event.buttonState != 0)
+        if (action == TouchpadContactRouter.Action.UP ||
+            action == TouchpadContactRouter.Action.CANCEL) {
+            touchpadContacts.remove(event.deviceId)
+        }
+
+        // Opt-in via adb log tag. Never log coordinates, keystrokes or session data.
+        if (Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
+            Log.d("RustDeskTouchpad", "action=$action gesture=$gesture buttons=${event.buttonState} routes=$routes")
+        }
+
+        var handled = routes.isEmpty()
+        for (route in routes) {
+            if (route == TouchpadContactRouter.Route.ORIGINAL) {
+                handled = super.dispatchTouchEvent(event) || handled
+                continue
+            }
+            val mouseAction = when (route) {
+                TouchpadContactRouter.Route.HOVER -> MotionEvent.ACTION_HOVER_MOVE
+                TouchpadContactRouter.Route.MOUSE_DOWN,
+                TouchpadContactRouter.Route.PAN_DOWN -> MotionEvent.ACTION_DOWN
+                TouchpadContactRouter.Route.MOUSE_MOVE,
+                TouchpadContactRouter.Route.PAN_MOVE -> MotionEvent.ACTION_MOVE
+                TouchpadContactRouter.Route.MOUSE_UP,
+                TouchpadContactRouter.Route.PAN_UP -> MotionEvent.ACTION_UP
+                TouchpadContactRouter.Route.MOUSE_CANCEL,
+                TouchpadContactRouter.Route.PAN_CANCEL -> MotionEvent.ACTION_CANCEL
+                TouchpadContactRouter.Route.ORIGINAL -> continue
+            }
+            val buttons = when (route) {
+                TouchpadContactRouter.Route.MOUSE_DOWN,
+                TouchpadContactRouter.Route.MOUSE_MOVE -> event.buttonState
+                else -> 0
+            }
+            val mouseEvent = touchpadMouseEvent(event, mouseAction, buttons)
+            try {
+                if (route == TouchpadContactRouter.Route.HOVER) {
+                    super.dispatchGenericMotionEvent(mouseEvent)
+                } else {
+                    super.dispatchTouchEvent(mouseEvent)
+                }
+                // Keep receiving the rest of the physical contact, even when Flutter
+                // has no hover listener for the current widget.
+                handled = true
+            } finally {
+                mouseEvent.recycle()
+            }
+        }
+        return handled
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

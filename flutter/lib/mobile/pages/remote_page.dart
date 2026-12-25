@@ -5,6 +5,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
 import 'package:flutter_hbb/consts.dart';
+import 'package:flutter_hbb/mobile/widgets/desktop_input_cursor.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
@@ -590,7 +591,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Widget getRawPointerAndKeyBody(Widget child) {
     final ffiModel = Provider.of<FfiModel>(context);
     return RawPointerMouseRegion(
-      cursor: ffiModel.keyboard ? SystemMouseCursors.none : MouseCursor.defer,
+      cursor: mobileControlCursor(
+           android: isAndroid,
+           relativeMouse: inputModel.relativeMouseMode.value,
+           keyboardEnabled: ffiModel.keyboard),
       inputModel: inputModel,
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
@@ -727,7 +731,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                   (_showEdit || chatKeyboardRequested),
               showGestureHelp: _showGestureHelp);
         }),
-        if (showCursorPaint) CursorPaint(widget.id),
+        Obx(() {
+          final physicalMouse = inputModel.isPhysicalMouse.value;
+          final showRemoteCursor = ShowRemoteCursorState.find(widget.id).value;
+          return paintMobileRemoteCursor(
+                  canPaint: showCursorPaint,
+                  android: isAndroid,
+                  physicalMouse: physicalMouse,
+                  showRemoteCursor: showRemoteCursor)
+              ? CursorPaint(widget.id)
+              : const SizedBox.shrink();
+        }),
         if (gFFI.ffiModel.touchMode)
           FloatingMouse(
             ffi: gFFI,
