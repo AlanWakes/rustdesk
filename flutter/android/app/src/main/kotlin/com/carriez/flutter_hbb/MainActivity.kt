@@ -51,10 +51,12 @@ class MainActivity : FlutterActivity() {
     }
 
     private val channelTag = "mChannel"
+    private val reqTouchpadDiagnostic = 0x6D41
     private val logTag = "mMainActivity"
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
+        data class ExportTouchpadTrace(val report: String, val result: MethodChannel.Result) : PendingPicker()
         data class ImportDirectory(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFiles(
             val sources: List<File>,
@@ -79,6 +81,7 @@ class MainActivity : FlutterActivity() {
             channelTag
         )
         initFlutterChannel(flutterMethodChannel!!)
+        initTouchpadDiagnosticsChannel(flutterEngine)
         thread {
             try {
                 setCodecInfo()
@@ -99,6 +102,7 @@ class MainActivity : FlutterActivity() {
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
         val hover = normalizeTouchpadHover(event)
+        TouchpadDiagnostics.record(event, "generic") { if (hover == null) "ORIGINAL" else "NORMALIZED_HOVER" }
         if (isVirtualMouseFinger(event) && Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
             Log.d("RustDeskTouchpad", "genericAction=${event.actionMasked} gesture=${touchpadGesture(event)} buttons=${event.buttonState} normalized=${hover != null}")
         }
@@ -114,15 +118,23 @@ class MainActivity : FlutterActivity() {
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (!isTouchpadContact(event)) {
+            TouchpadDiagnostics.record(event, "touch") { "ORIGINAL_UNMATCHED" }
             if (isVirtualMouseFinger(event) && Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
                 Log.d("RustDeskTouchpad", "unmatchedContact action=${event.actionMasked} gesture=${touchpadGesture(event)} buttons=${event.buttonState}")
             }
             return super.dispatchTouchEvent(event)
         }
-        val action = touchpadContactAction(event) ?: return super.dispatchTouchEvent(event)
+        val action = touchpadContactAction(event)
+        if (action == null) {
+            TouchpadDiagnostics.record(event, "touch") { "ORIGINAL_ACTION" }
+            return super.dispatchTouchEvent(event)
+        }
         val router = touchpadContacts.getOrPut(event.deviceId) { TouchpadContactRouter() }
         val gesture = touchpadGesture(event)
         val routes = router.route(action, gesture, event.buttonState != 0)
+        TouchpadDiagnostics.record(event, "touch") {
+            "gesture=$gesture routes=" + (if (routes.isEmpty()) "NONE" else routes.joinToString(","))
+        }
         if (action == TouchpadContactRouter.Action.UP ||
             action == TouchpadContactRouter.Action.CANCEL) {
             touchpadContacts.remove(event.deviceId)
@@ -175,6 +187,26 @@ class MainActivity : FlutterActivity() {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqTouchpadDiagnostic) {
+            val pending = pendingPicker as? PendingPicker.ExportTouchpadTrace ?: return
+            pendingPicker = null
+            val destination = data?.data
+            if (resultCode != Activity.RESULT_OK || destination == null) {
+                pending.result.success(false)
+                return
+            }
+            thread {
+                try {
+                    contentResolver.openOutputStream(destination, "wt")?.use { output ->
+                        output.write(pending.report.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("Unable to write the diagnostic report")
+                    runOnUiThread { pending.result.success(true) }
+                } catch (e: Exception) {
+                    runOnUiThread { pending.result.error("export_failed", "Unable to write the report", null) }
+                }
+            }
+            return
+        }
         if (documentPicker.onResult(requestCode, resultCode, data)) return
         if (requestCode == REQ_IMPORT_FILES) {
             val pending = pendingPicker as? PendingPicker.ImportFiles ?: return
@@ -297,6 +329,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        (pendingPicker as? PendingPicker.ExportTouchpadTrace)?.let {
+            pendingPicker = null
+            it.result.error("picker_closed", "Diagnostic export was interrupted", null)
+        }
+        if (isFinishing) TouchpadDiagnostics.clear()
         documentPicker.close()
         Log.e(logTag, "onDestroy")
         // Close outgoing connections when the user actually exits, not on configuration changes.
@@ -304,6 +341,48 @@ class MainActivity : FlutterActivity() {
             FFI.closeAllSessions()
         }
         super.onDestroy()
+    }
+
+    private fun initTouchpadDiagnosticsChannel(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, TouchpadDiagnostics.CHANNEL)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "snapshot" -> result.success(TouchpadDiagnostics.snapshot())
+                    "start" -> result.success(TouchpadDiagnostics.start())
+                    "stop" -> result.success(TouchpadDiagnostics.stop())
+                    "clear" -> result.success(TouchpadDiagnostics.clear())
+                    "report" -> {
+                        if (TouchpadDiagnostics.isRecording()) {
+                            result.error("recording", "Stop the recording before exporting", null)
+                        } else {
+                            result.success(TouchpadDiagnostics.report())
+                        }
+                    }
+                    "save" -> {
+                        if (TouchpadDiagnostics.isRecording()) {
+                            result.error("recording", "Stop the recording before exporting", null)
+                        } else if (pendingPicker != null) {
+                            result.error("picker_in_progress", "Another document picker is open", null)
+                        } else {
+                            pendingPicker = PendingPicker.ExportTouchpadTrace(TouchpadDiagnostics.report(), result)
+                            try {
+                                startActivityForResult(
+                                    Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                        addCategory(Intent.CATEGORY_OPENABLE)
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TITLE, "rustdesk-touchpad-trace.txt")
+                                    },
+                                    reqTouchpadDiagnostic
+                                )
+                            } catch (e: Exception) {
+                                pendingPicker = null
+                                result.error("picker_unavailable", "Unable to open the save dialog", null)
+                            }
+                        }
+                    }
+                    else -> result.notImplemented()
+                }
+            }
     }
 
     private fun initFlutterChannel(flutterMethodChannel: MethodChannel) {

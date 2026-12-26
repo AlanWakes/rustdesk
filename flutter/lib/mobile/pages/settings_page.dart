@@ -23,6 +23,7 @@ import '../widgets/dialog.dart';
 import 'home_page.dart';
 import 'mobile_keyboard_shortcuts_page.dart';
 import 'scan_page.dart';
+import 'touchpad_diagnostics_page.dart';
 
 class SettingsPage extends StatefulWidget implements PageShape {
   @override
@@ -766,6 +767,14 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             ],
           ),
         SettingsSection(title: Text(translate("Settings")), tiles: [
+          if (isAndroid && !disabledSettings)
+            SettingsTile(
+                title: Text(touchpadDiagnosticTitle(context)),
+                leading: Icon(Icons.bug_report_outlined),
+                onPressed: (context) {
+                  Navigator.of(context).push(MaterialPageRoute<void>(
+                      builder: (_) => const TouchpadDiagnosticsPage()));
+                }),
           if (!disabledSettings && !_hideNetwork && !_hideServer)
             SettingsTile(
                 title: Text(translate('ID/Relay Server')),

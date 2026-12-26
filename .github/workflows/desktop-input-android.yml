@@ -15,7 +15,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   VERSION: "1.5.5"
-  ALPHA: "3"
+  ALPHA: "4"
   ANDROID_VERSION_CODE_OFFSET: "70"
   ARM64_SPLIT_VERSION_CODE_OFFSET: "2000"
   NDK_VERSION: "r28c"
@@ -29,42 +29,26 @@ jobs:
       name: ${{ steps.version.outputs.name }}
       code: ${{ steps.version.outputs.code }}
       apk_code: ${{ steps.version.outputs.apk_code }}
-      reuse: ${{ steps.version.outputs.reuse }}
     steps:
       - name: Choose Android version
         id: version
         shell: bash
-        env:
-          # One-time recovery: only the specific push following the successfully
-          # compiled Alpha 3 commit may reuse its already-built artifact.
-          RECOVER_ALPHA3: >-
-            ${{ github.event_name == 'push' &&
-                github.event.before == '1abdb6ad81c8ed741fc165acc92bc19e6290bd3d' &&
-                startsWith(github.event.head_commit.message, 'ci(android) recover compiled Alpha 3') }}
         run: |
           set -euo pipefail
-          if [[ "$RECOVER_ALPHA3" == "true" ]]; then
-            code=74
-            reuse=true
-          else
-            code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
-            reuse=false
-          fi
+          code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
           # Flutter --split-per-abi adds 2000 to the ARM64 base build number.
           apk_code=$((code + ARM64_SPLIT_VERSION_CODE_OFFSET))
-          if (( code <= 73 || apk_code > 2100000000 )); then
+          if (( apk_code <= 2074 || apk_code > 2100000000 )); then
             echo "::error::Android versionCode must exceed the previous build and stay in the supported range"
             exit 1
           fi
           echo "name=${VERSION}-alpha${ALPHA}" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
           echo "apk_code=$apk_code" >> "$GITHUB_OUTPUT"
-          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
-          echo "Version ${VERSION}-alpha${ALPHA}: base=$code, ARM64=$apk_code, reuse=$reuse"
+          echo "Version ${VERSION}-alpha${ALPHA}: base=$code, ARM64=$apk_code"
 
   generate-bridge:
     needs: [version]
-    if: needs.version.outputs.reuse != 'true'
     uses: ./.github/workflows/bridge.yml
     with:
       use-cache: false
@@ -254,19 +238,22 @@ jobs:
             ;;
           esac
 
-      - name: Run native touchpad contact routing tests
+      - name: Run native touchpad contact and trace tests
         shell: bash
         run: |
           TEST_OUT="$(mktemp -d)"
           javac -source 8 -target 8 -d "$TEST_OUT" \
             flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadContactRouter.java \
-            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadContactRouterTest.java
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadContactRouterTest.java \
+            flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadTraceBuffer.java \
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadTraceBufferTest.java
           java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadContactRouterTest
+          java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadTraceBufferTest
           rm -rf "$TEST_OUT"
 
-      - name: Run Android trackpad and cursor regression tests
+      - name: Run Android trackpad, cursor and diagnostics regression tests
         working-directory: flutter
-        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart
+        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart test/touchpad_diagnostics_page_test.dart
 
       - name: Build rustdesk
         shell: bash
@@ -332,19 +319,12 @@ jobs:
 
   sign-android:
     needs: [version, build-rustdesk-android]
-    if: >-
-      ${{ always() && !cancelled() &&
-          github.repository == 'AlanWakes/rustdesk' &&
-          github.ref == 'refs/heads/experiment/controller-only-signed' &&
-          needs.version.result == 'success' &&
-          ((needs.version.outputs.reuse == 'true' && needs.build-rustdesk-android.result == 'skipped') ||
-           (needs.version.outputs.reuse == 'false' && needs.build-rustdesk-android.result == 'success')) }}
+    if: github.repository == 'AlanWakes/rustdesk' && github.ref == 'refs/heads/experiment/controller-only-signed'
     name: Sign and verify controller-only ARM64 APK
     runs-on: ubuntu-24.04
     environment: android-signing
     permissions:
       contents: read
-      actions: read
     env:
       BUILD_NAME: ${{ needs.version.outputs.name }}
       BUILD_CODE: ${{ needs.version.outputs.apk_code }}
@@ -352,29 +332,10 @@ jobs:
       # No source checkout, Rust/Flutter dependencies or project build scripts
       # are run in this job. Only this signing step receives the private key.
       - name: Download intermediate
-        if: needs.version.outputs.reuse != 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: internal-debug-intermediate-do-not-install
           path: intermediate
-
-      - name: Recover compiled Alpha 3 APK from run 51925074291
-        if: needs.version.outputs.reuse == 'true'
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          github-token: ${{ github.token }}
-          repository: AlanWakes/rustdesk
-          run-id: 51925074291
-          artifact-ids: 17904956583
-          merge-multiple: true
-          path: intermediate
-
-      - name: Verify recovered APK matches the inspected build
-        if: needs.version.outputs.reuse == 'true'
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo '5b2d7c387a4271fa6bffe4c392d5ee10838efc9f4b772d4948ee58785907ca9f  intermediate/rustdesk-build-intermediate.apk' | sha256sum --check
 
       - name: Check APK metadata before signing
         shell: bash
