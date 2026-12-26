@@ -1,8 +1,8 @@
-name: Controller Only Android ARM64 - Alpha 3
+name: Controller Only Android ARM64 - Signed
 on:
   push:
     branches:
-      - experiment/controller-only-alpha3
+      - experiment/controller-only-signed
   workflow_dispatch:
 
 permissions:
@@ -15,16 +15,44 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   VERSION: "1.5.5"
+  ALPHA: "3"
+  ANDROID_VERSION_CODE_OFFSET: "70"
   NDK_VERSION: "r28c"
 
 jobs:
+  version:
+    # Never reach the signing environment from another branch or a fork PR.
+    if: github.repository == 'AlanWakes/rustdesk' && github.ref == 'refs/heads/experiment/controller-only-signed'
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+      code: ${{ steps.version.outputs.code }}
+    steps:
+      - name: Choose Android version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
+          if (( code <= 73 || code > 2100000000 )); then
+            echo "::error::Android versionCode must exceed the Alpha 2/3 build 73 and stay in the supported range"
+            exit 1
+          fi
+          echo "name=${VERSION}-alpha${ALPHA}" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "Building ${VERSION}-alpha${ALPHA} ($code)"
+
   generate-bridge:
+    needs: [version]
     uses: ./.github/workflows/bridge.yml
     with:
       use-cache: false
 
   build-rustdesk-android:
-    needs: [generate-bridge]
+    needs: [version, generate-bridge]
+    env:
+      BUILD_NAME: ${{ needs.version.outputs.name }}
+      BUILD_CODE: ${{ needs.version.outputs.code }}
     name: build rustdesk android apk ${{ matrix.job.target }}
     runs-on: ${{ matrix.job.os }}
     strategy:
@@ -227,7 +255,8 @@ jobs:
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-          # temporary use debug sign config
+          # Intermediate only: build without access to the permanent signing key.
+          # The isolated signing job replaces this temporary debug certificate.
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
@@ -236,7 +265,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi
+              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi --build-name "$BUILD_NAME" --build-number "$BUILD_CODE"
               mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             armv7-linux-androideabi)
@@ -245,7 +274,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi
+              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi --build-name "$BUILD_NAME" --build-number "$BUILD_CODE"
               mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             x86_64-linux-android)
@@ -254,7 +283,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi
+              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi --build-name "$BUILD_NAME" --build-number "$BUILD_CODE"
               mv build/app/outputs/flutter-apk/app-x86_64-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             i686-linux-android)
@@ -263,40 +292,132 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi
+              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi --build-name "$BUILD_NAME" --build-number "$BUILD_CODE"
               mv build/app/outputs/flutter-apk/app-x86-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
           esac
           popd
-          mkdir -p signed-apk; pushd signed-apk
-          mv ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk .
+          mkdir -p intermediate
+          mv rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk intermediate/rustdesk-build-intermediate.apk
 
-      - name: Verify experimental APK
+      - name: Upload intermediate APK (not for installation)
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: internal-debug-intermediate-do-not-install
+          path: intermediate/rustdesk-build-intermediate.apk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+
+  sign-android:
+    needs: [version, build-rustdesk-android]
+    if: github.repository == 'AlanWakes/rustdesk' && github.ref == 'refs/heads/experiment/controller-only-signed'
+    name: Sign and verify controller-only ARM64 APK
+    runs-on: ubuntu-24.04
+    environment: android-signing
+    permissions:
+      contents: read
+    env:
+      BUILD_NAME: ${{ needs.version.outputs.name }}
+      BUILD_CODE: ${{ needs.version.outputs.code }}
+    steps:
+      # No source checkout, Rust/Flutter dependencies or project build scripts
+      # are run in this job. Only this signing step receives the private key.
+      - name: Download intermediate
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: internal-debug-intermediate-do-not-install
+          path: intermediate
+
+      - name: Check APK metadata before signing
         shell: bash
         run: |
-          APK="signed-apk/rustdesk-${VERSION}-aarch64.apk"
+          set -euo pipefail
+          APK="intermediate/rustdesk-build-intermediate.apk"
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
           BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
-          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK"
-          "$BUILD_TOOLS/aapt" dump badging "$APK" | tee apk-badging.txt
-          grep -q "^package: name='com.carriez.flutter_hbb.desktopinput'" apk-badging.txt
-          grep -q "native-code:.*'arm64-v8a'" apk-badging.txt
-          "$BUILD_TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > apk-manifest.txt
-          if grep -E 'BIND_ACCESSIBILITY_SERVICE|android.accessibilityservice.AccessibilityService|FOREGROUND_SERVICE_MEDIA_PROJECTION|FOREGROUND_SERVICE_MICROPHONE|FOREGROUND_SERVICE_SPECIAL_USE|RECORD_AUDIO|SYSTEM_ALERT_WINDOW|RECEIVE_BOOT_COMPLETED|REQUEST_IGNORE_BATTERY_OPTIMIZATIONS|BIND_NOTIFICATION_LISTENER_SERVICE|READ_SMS|RECEIVE_SMS|\.(InputService|MainService|BootReceiver|FloatingWindowService|PermissionRequestTransparentActivity)' apk-manifest.txt; then
+          test -x "$BUILD_TOOLS/apksigner"
+          test -x "$BUILD_TOOLS/aapt"
+          "$BUILD_TOOLS/apksigner" verify "$APK"
+          "$BUILD_TOOLS/aapt" dump badging "$APK" > intermediate-badging.txt
+          grep -Fq "package: name='com.carriez.flutter_hbb.desktopinput'" intermediate-badging.txt
+          grep -Fq "versionCode='$BUILD_CODE'" intermediate-badging.txt
+          grep -Fq "versionName='$BUILD_NAME'" intermediate-badging.txt
+          grep -q "native-code:.*'arm64-v8a'" intermediate-badging.txt
+          if grep -q '^application-debuggable' intermediate-badging.txt; then
+            echo "::error::Refusing to sign a debuggable APK"
+            exit 1
+          fi
+          "$BUILD_TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > intermediate-manifest.txt
+          if grep -E 'BIND_ACCESSIBILITY_SERVICE|android.accessibilityservice.AccessibilityService|FOREGROUND_SERVICE_MEDIA_PROJECTION|FOREGROUND_SERVICE_MICROPHONE|FOREGROUND_SERVICE_SPECIAL_USE|RECORD_AUDIO|SYSTEM_ALERT_WINDOW|RECEIVE_BOOT_COMPLETED|REQUEST_IGNORE_BATTERY_OPTIMIZATIONS|BIND_NOTIFICATION_LISTENER_SERVICE|READ_SMS|RECEIVE_SMS|\.(InputService|MainService|BootReceiver|FloatingWindowService|PermissionRequestTransparentActivity)' intermediate-manifest.txt; then
             echo "::error::Controller-only APK contains a host component or host-only permission"
             exit 1
           fi
-          mv "$APK" rustdesk-controller-only-1.5.5-alpha3-arm64.apk
-          sha256sum rustdesk-controller-only-1.5.5-alpha3-arm64.apk > SHA256SUMS.txt
 
-      - name: Upload test APK
+      - name: Sign with permanent Android key
+        shell: bash
+        env:
+          RUSTDESK_SIGNING_KEYSTORE_B64: ${{ secrets.RUSTDESK_SIGNING_KEYSTORE_B64 }}
+          RUSTDESK_SIGNING_PASSWORD: ${{ secrets.RUSTDESK_SIGNING_PASSWORD }}
+        run: |
+          set -euo pipefail
+          umask 077
+          if [[ -z "$RUSTDESK_SIGNING_KEYSTORE_B64" || -z "$RUSTDESK_SIGNING_PASSWORD" ]]; then
+            echo "::error::Configure android-signing environment secrets before building"
+            exit 1
+          fi
+          KEYSTORE="$(mktemp "$RUNNER_TEMP/rustdesk-signing.XXXXXX")"
+          trap 'rm -f -- "$KEYSTORE"' EXIT
+          printf '%s' "$RUSTDESK_SIGNING_KEYSTORE_B64" | base64 --decode > "$KEYSTORE"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          mkdir -p final
+          APK="final/rustdesk-controller-only-${BUILD_NAME}-build-${BUILD_CODE}-arm64.apk"
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KEYSTORE" --ks-type PKCS12 --ks-key-alias rustdesk-controller \
+            --ks-pass env:RUSTDESK_SIGNING_PASSWORD --key-pass env:RUSTDESK_SIGNING_PASSWORD \
+            --out "$APK" intermediate/rustdesk-build-intermediate.apk
+
+      - name: Verify permanent certificate and APK
+        shell: bash
+        env:
+          EXPECTED_CERT_SHA256: ${{ vars.RUSTDESK_SIGNING_CERT_SHA256 }}
+        run: |
+          set -euo pipefail
+          APK="final/rustdesk-controller-only-${BUILD_NAME}-build-${BUILD_CODE}-arm64.apk"
+          SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT}}"
+          BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee final/apk-signing-cert.txt
+          expected="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' final/apk-signing-cert.txt | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          count="$(grep -cE '^Signer #[0-9]+ certificate SHA-256 digest:' final/apk-signing-cert.txt || true)"
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$count" != "1" || "$actual" != "$expected" ]]; then
+            echo "::error::APK certificate does not match the pinned signing fingerprint"
+            exit 1
+          fi
+          "$BUILD_TOOLS/aapt" dump badging "$APK" | tee final/apk-badging.txt
+          grep -Fq "package: name='com.carriez.flutter_hbb.desktopinput'" final/apk-badging.txt
+          grep -Fq "versionCode='$BUILD_CODE'" final/apk-badging.txt
+          grep -Fq "versionName='$BUILD_NAME'" final/apk-badging.txt
+          grep -q "native-code:.*'arm64-v8a'" final/apk-badging.txt
+          if grep -q '^application-debuggable' final/apk-badging.txt; then
+            echo "::error::Final APK is debuggable"
+            exit 1
+          fi
+          "$BUILD_TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > final/apk-manifest.txt
+          cmp intermediate-manifest.txt final/apk-manifest.txt
+          (cd final && sha256sum rustdesk-controller-only-*.apk > SHA256SUMS.txt)
+
+      - name: Upload verified signed APK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-controller-only-alpha3-arm64
+          name: rustdesk-controller-only-${{ needs.version.outputs.name }}-build-${{ needs.version.outputs.code }}-arm64
           path: |
-            rustdesk-controller-only-1.5.5-alpha3-arm64.apk
-            SHA256SUMS.txt
-            apk-badging.txt
-            apk-manifest.txt
+            final/rustdesk-controller-only-*.apk
+            final/SHA256SUMS.txt
+            final/apk-badging.txt
+            final/apk-manifest.txt
+            final/apk-signing-cert.txt
           if-no-files-found: error
           retention-days: 14
+          overwrite: true
