@@ -39,7 +39,7 @@ jobs:
           # compiled Alpha 3 commit may reuse its already-built artifact.
           RECOVER_ALPHA3: >-
             ${{ github.event_name == 'push' &&
-                github.event.before == '1dfd0dec0450728ff0e6070b42cb1f4ea6683fc7' &&
+                github.event.before == '1abdb6ad81c8ed741fc165acc92bc19e6290bd3d' &&
                 startsWith(github.event.head_commit.message, 'ci(android) recover compiled Alpha 3') }}
         run: |
           set -euo pipefail
@@ -442,12 +442,23 @@ jobs:
           BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           "$BUILD_TOOLS/apksigner" verify --verbose --print-certs "$APK" | tee final/apk-signing-cert.txt
           expected="$(printf '%s' "$EXPECTED_CERT_SHA256" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
-          actual="$(sed -n 's/^Signer #1 certificate SHA-256 digest: //p' final/apk-signing-cert.txt | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
-          count="$(grep -cE '^Signer #[0-9]+ certificate SHA-256 digest:' final/apk-signing-cert.txt || true)"
-          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$count" != "1" || "$actual" != "$expected" ]]; then
-            echo "::error::APK certificate does not match the pinned signing fingerprint"
+          # Newer apksigner uses "V3.0 Signer: ..." rather than "Signer #1 ...".
+          # Require exactly one signer and compare every reported certificate
+          # fingerprint (all signature schemes) to the pinned fingerprint.
+          count="$(sed -nE 's/^Number of signers: ([0-9]+)[[:space:]]*$/\1/p' final/apk-signing-cert.txt)"
+          mapfile -t fingerprints < <(sed -nE 's/^(V[0-9.]+ )?Signer( #[0-9]+)?:? certificate SHA-256 digest: //p' final/apk-signing-cert.txt)
+          if [[ ! "$expected" =~ ^[0-9a-f]{64}$ || "$count" != "1" || "${#fingerprints[@]}" -eq 0 ]]; then
+            echo "::error::APK signing report is missing one verified signer or a usable pinned fingerprint"
             exit 1
           fi
+          for fingerprint in "${fingerprints[@]}"; do
+            actual="$(printf '%s' "$fingerprint" | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+            if [[ "$actual" != "$expected" ]]; then
+              echo "::error::APK certificate does not match the pinned signing fingerprint"
+              exit 1
+            fi
+          done
+          echo "Verified exactly one signer matching the pinned SHA-256 fingerprint."
           "$BUILD_TOOLS/aapt" dump badging "$APK" | tee final/apk-badging.txt
           grep -Fq "package: name='com.carriez.flutter_hbb.desktopinput'" final/apk-badging.txt
           grep -Fq "versionCode='$BUILD_CODE'" final/apk-badging.txt
