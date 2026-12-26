@@ -17,6 +17,7 @@ env:
   VERSION: "1.5.5"
   ALPHA: "3"
   ANDROID_VERSION_CODE_OFFSET: "70"
+  ARM64_SPLIT_VERSION_CODE_OFFSET: "2000"
   NDK_VERSION: "r28c"
 
 jobs:
@@ -27,23 +28,43 @@ jobs:
     outputs:
       name: ${{ steps.version.outputs.name }}
       code: ${{ steps.version.outputs.code }}
+      apk_code: ${{ steps.version.outputs.apk_code }}
+      reuse: ${{ steps.version.outputs.reuse }}
     steps:
       - name: Choose Android version
         id: version
         shell: bash
+        env:
+          # One-time recovery: only the specific push following the successfully
+          # compiled Alpha 3 commit may reuse its already-built artifact.
+          RECOVER_ALPHA3: >-
+            ${{ github.event_name == 'push' &&
+                github.event.before == '1dfd0dec0450728ff0e6070b42cb1f4ea6683fc7' &&
+                startsWith(github.event.head_commit.message, 'ci(android) recover compiled Alpha 3') }}
         run: |
           set -euo pipefail
-          code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
-          if (( code <= 73 || code > 2100000000 )); then
-            echo "::error::Android versionCode must exceed the Alpha 2/3 build 73 and stay in the supported range"
+          if [[ "$RECOVER_ALPHA3" == "true" ]]; then
+            code=74
+            reuse=true
+          else
+            code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
+            reuse=false
+          fi
+          # Flutter --split-per-abi adds 2000 to the ARM64 base build number.
+          apk_code=$((code + ARM64_SPLIT_VERSION_CODE_OFFSET))
+          if (( code <= 73 || apk_code > 2100000000 )); then
+            echo "::error::Android versionCode must exceed the previous build and stay in the supported range"
             exit 1
           fi
           echo "name=${VERSION}-alpha${ALPHA}" >> "$GITHUB_OUTPUT"
           echo "code=$code" >> "$GITHUB_OUTPUT"
-          echo "Building ${VERSION}-alpha${ALPHA} ($code)"
+          echo "apk_code=$apk_code" >> "$GITHUB_OUTPUT"
+          echo "reuse=$reuse" >> "$GITHUB_OUTPUT"
+          echo "Version ${VERSION}-alpha${ALPHA}: base=$code, ARM64=$apk_code, reuse=$reuse"
 
   generate-bridge:
     needs: [version]
+    if: needs.version.outputs.reuse != 'true'
     uses: ./.github/workflows/bridge.yml
     with:
       use-cache: false
@@ -311,23 +332,49 @@ jobs:
 
   sign-android:
     needs: [version, build-rustdesk-android]
-    if: github.repository == 'AlanWakes/rustdesk' && github.ref == 'refs/heads/experiment/controller-only-signed'
+    if: >-
+      ${{ always() && !cancelled() &&
+          github.repository == 'AlanWakes/rustdesk' &&
+          github.ref == 'refs/heads/experiment/controller-only-signed' &&
+          needs.version.result == 'success' &&
+          ((needs.version.outputs.reuse == 'true' && needs.build-rustdesk-android.result == 'skipped') ||
+           (needs.version.outputs.reuse == 'false' && needs.build-rustdesk-android.result == 'success')) }}
     name: Sign and verify controller-only ARM64 APK
     runs-on: ubuntu-24.04
     environment: android-signing
     permissions:
       contents: read
+      actions: read
     env:
       BUILD_NAME: ${{ needs.version.outputs.name }}
-      BUILD_CODE: ${{ needs.version.outputs.code }}
+      BUILD_CODE: ${{ needs.version.outputs.apk_code }}
     steps:
       # No source checkout, Rust/Flutter dependencies or project build scripts
       # are run in this job. Only this signing step receives the private key.
       - name: Download intermediate
+        if: needs.version.outputs.reuse != 'true'
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           name: internal-debug-intermediate-do-not-install
           path: intermediate
+
+      - name: Recover compiled Alpha 3 APK from run 51925074291
+        if: needs.version.outputs.reuse == 'true'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          github-token: ${{ github.token }}
+          repository: AlanWakes/rustdesk
+          run-id: 51925074291
+          artifact-ids: 17904956583
+          merge-multiple: true
+          path: intermediate
+
+      - name: Verify recovered APK matches the inspected build
+        if: needs.version.outputs.reuse == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '5b2d7c387a4271fa6bffe4c392d5ee10838efc9f4b772d4948ee58785907ca9f  intermediate/rustdesk-build-intermediate.apk' | sha256sum --check
 
       - name: Check APK metadata before signing
         shell: bash
@@ -339,10 +386,16 @@ jobs:
           test -x "$BUILD_TOOLS/apksigner"
           test -x "$BUILD_TOOLS/aapt"
           "$BUILD_TOOLS/apksigner" verify "$APK"
-          "$BUILD_TOOLS/aapt" dump badging "$APK" > intermediate-badging.txt
+          "$BUILD_TOOLS/aapt" dump badging "$APK" | tee intermediate-badging.txt
           grep -Fq "package: name='com.carriez.flutter_hbb.desktopinput'" intermediate-badging.txt
-          grep -Fq "versionCode='$BUILD_CODE'" intermediate-badging.txt
-          grep -Fq "versionName='$BUILD_NAME'" intermediate-badging.txt
+          if ! grep -Fq "versionCode='$BUILD_CODE'" intermediate-badging.txt; then
+            echo "::error::Expected ARM64 versionCode $BUILD_CODE"
+            exit 1
+          fi
+          if ! grep -Fq "versionName='$BUILD_NAME'" intermediate-badging.txt; then
+            echo "::error::Expected versionName $BUILD_NAME"
+            exit 1
+          fi
           grep -q "native-code:.*'arm64-v8a'" intermediate-badging.txt
           if grep -q '^application-debuggable' intermediate-badging.txt; then
             echo "::error::Refusing to sign a debuggable APK"
@@ -411,7 +464,7 @@ jobs:
       - name: Upload verified signed APK
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
-          name: rustdesk-controller-only-${{ needs.version.outputs.name }}-build-${{ needs.version.outputs.code }}-arm64
+          name: rustdesk-controller-only-${{ needs.version.outputs.name }}-build-${{ needs.version.outputs.apk_code }}-arm64
           path: |
             final/rustdesk-controller-only-*.apk
             final/SHA256SUMS.txt
