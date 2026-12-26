@@ -16,6 +16,7 @@ import android.os.Bundle
 import android.os.Build
 import android.util.Log
 import android.view.KeyEvent
+import android.view.InputDevice
 import android.view.MotionEvent
 import android.view.WindowManager
 import android.media.MediaCodecInfo
@@ -115,10 +116,27 @@ class MainActivity : FlutterActivity() {
     }
 
     private val touchpadContacts = mutableMapOf<Int, TouchpadContactRouter>()
+    // Transient origin for an actual single contact. Never written to the diagnostic trace.
+    private val touchpadDragOrigins = mutableMapOf<Int, MotionEvent>()
+
+    private fun clearTouchpadDragOrigin(deviceId: Int) {
+        touchpadDragOrigins.remove(deviceId)?.recycle()
+    }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
         if (!isTouchpadContact(event)) {
-            TouchpadDiagnostics.record(event, "touch") { "ORIGINAL_UNMATCHED" }
+            // A pinch may add a pointer before the single-pointer router sees its new
+            // classification. Terminate any synthetic primary press first.
+            val interrupted = if (event.source == InputDevice.SOURCE_MOUSE && event.pointerCount > 1) {
+                val routes = touchpadContacts[event.deviceId]?.interruptForMultitouch().orEmpty()
+                clearTouchpadDragOrigin(event.deviceId)
+                if (routes.isNotEmpty()) dispatchTouchpadRoutes(event, routes)
+                routes
+            } else emptyList()
+            TouchpadDiagnostics.record(event, "touch") {
+                if (interrupted.isEmpty()) "ORIGINAL_UNMATCHED" else
+                    interrupted.joinToString(",") + ",ORIGINAL_UNMATCHED"
+            }
             if (isVirtualMouseFinger(event) && Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
                 Log.d("RustDeskTouchpad", "unmatchedContact action=${event.actionMasked} gesture=${touchpadGesture(event)} buttons=${event.buttonState}")
             }
@@ -129,9 +147,19 @@ class MainActivity : FlutterActivity() {
             TouchpadDiagnostics.record(event, "touch") { "ORIGINAL_ACTION" }
             return super.dispatchTouchEvent(event)
         }
-        val router = touchpadContacts.getOrPut(event.deviceId) { TouchpadContactRouter() }
+        val router = touchpadContacts.getOrPut(event.deviceId) {
+            // Older Android versions cannot reliably classify two-finger swipes.
+            TouchpadContactRouter(Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+        }
         val gesture = touchpadGesture(event)
         val routes = router.route(action, gesture, event.buttonState != 0)
+        if (action == TouchpadContactRouter.Action.DOWN) {
+            clearTouchpadDragOrigin(event.deviceId)
+            if (router.isAwaitingDrag()) {
+                touchpadDragOrigins[event.deviceId] = touchpadMouseEvent(
+                    event, MotionEvent.ACTION_DOWN, MotionEvent.BUTTON_PRIMARY)
+            }
+        }
         TouchpadDiagnostics.record(event, "touch") {
             "gesture=$gesture routes=" + (if (routes.isEmpty()) "NONE" else routes.joinToString(","))
         }
@@ -145,6 +173,16 @@ class MainActivity : FlutterActivity() {
             Log.d("RustDeskTouchpad", "action=$action gesture=$gesture buttons=${event.buttonState} routes=$routes")
         }
 
+        return try {
+            dispatchTouchpadRoutes(event, routes)
+        } finally {
+            if (!router.isAwaitingDrag()) clearTouchpadDragOrigin(event.deviceId)
+        }
+    }
+
+    private fun dispatchTouchpadRoutes(
+        event: MotionEvent, routes: List<TouchpadContactRouter.Route>
+    ): Boolean {
         var handled = routes.isEmpty()
         for (route in routes) {
             if (route == TouchpadContactRouter.Route.ORIGINAL) {
@@ -154,21 +192,33 @@ class MainActivity : FlutterActivity() {
             val mouseAction = when (route) {
                 TouchpadContactRouter.Route.HOVER -> MotionEvent.ACTION_HOVER_MOVE
                 TouchpadContactRouter.Route.MOUSE_DOWN,
-                TouchpadContactRouter.Route.PAN_DOWN -> MotionEvent.ACTION_DOWN
+                TouchpadContactRouter.Route.PAN_DOWN,
+                TouchpadContactRouter.Route.DRAG_DOWN -> MotionEvent.ACTION_DOWN
                 TouchpadContactRouter.Route.MOUSE_MOVE,
-                TouchpadContactRouter.Route.PAN_MOVE -> MotionEvent.ACTION_MOVE
+                TouchpadContactRouter.Route.PAN_MOVE,
+                TouchpadContactRouter.Route.DRAG_MOVE -> MotionEvent.ACTION_MOVE
                 TouchpadContactRouter.Route.MOUSE_UP,
-                TouchpadContactRouter.Route.PAN_UP -> MotionEvent.ACTION_UP
+                TouchpadContactRouter.Route.PAN_UP,
+                TouchpadContactRouter.Route.DRAG_UP -> MotionEvent.ACTION_UP
                 TouchpadContactRouter.Route.MOUSE_CANCEL,
-                TouchpadContactRouter.Route.PAN_CANCEL -> MotionEvent.ACTION_CANCEL
+                TouchpadContactRouter.Route.PAN_CANCEL,
+                TouchpadContactRouter.Route.DRAG_CANCEL -> MotionEvent.ACTION_CANCEL
                 TouchpadContactRouter.Route.ORIGINAL -> continue
             }
             val buttons = when (route) {
                 TouchpadContactRouter.Route.MOUSE_DOWN,
                 TouchpadContactRouter.Route.MOUSE_MOVE -> event.buttonState
+                TouchpadContactRouter.Route.DRAG_DOWN,
+                TouchpadContactRouter.Route.DRAG_MOVE -> MotionEvent.BUTTON_PRIMARY
                 else -> 0
             }
-            val mouseEvent = touchpadMouseEvent(event, mouseAction, buttons)
+            val mouseEvent =
+                if (route == TouchpadContactRouter.Route.DRAG_DOWN) {
+                    touchpadDragOrigins.remove(event.deviceId)
+                        ?: touchpadMouseEvent(event, mouseAction, buttons)
+                } else {
+                    touchpadMouseEvent(event, mouseAction, buttons)
+                }
             try {
                 if (route == TouchpadContactRouter.Route.HOVER) {
                     super.dispatchGenericMotionEvent(mouseEvent)
@@ -329,6 +379,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        touchpadDragOrigins.values.forEach { it.recycle() }
+        touchpadDragOrigins.clear()
+        touchpadContacts.clear()
         (pendingPicker as? PendingPicker.ExportTouchpadTrace)?.let {
             pendingPicker = null
             it.result.error("picker_closed", "Diagnostic export was interrupted", null)

@@ -15,7 +15,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   VERSION: "1.5.5"
-  ALPHA: "4"
+  ALPHA: "5"
   ANDROID_VERSION_CODE_OFFSET: "70"
   ARM64_SPLIT_VERSION_CODE_OFFSET: "2000"
   NDK_VERSION: "r28c"
@@ -38,7 +38,7 @@ jobs:
           code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
           # Flutter --split-per-abi adds 2000 to the ARM64 base build number.
           apk_code=$((code + ARM64_SPLIT_VERSION_CODE_OFFSET))
-          if (( apk_code <= 2074 || apk_code > 2100000000 )); then
+          if (( apk_code <= 2077 || apk_code > 2100000000 )); then
             echo "::error::Android versionCode must exceed the previous build and stay in the supported range"
             exit 1
           fi
