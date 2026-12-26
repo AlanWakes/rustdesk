@@ -110,7 +110,8 @@ void main() {
         gestures: {
           CustomTouchGestureRecognizer: GestureRecognizerFactoryWithHandlers<
               CustomTouchGestureRecognizer>(
-            () => CustomTouchGestureRecognizer(allowTrackpadPanZoom: false),
+            () => CustomTouchGestureRecognizer(allowTrackpadPanZoom: false,
+                supportedDevices: kTouchBasedDeviceKinds),
             (recognizer) =>
                 recognizer.onTwoFingerScaleEnd = (_) => touchScaleEnds++,
           ),
@@ -145,5 +146,17 @@ void main() {
     await mouse.up();
     expect(mouseButtons, [kPrimaryMouseButton, kPrimaryMouseButton, 0]);
     await tester.pump(const Duration(milliseconds: 250));
+
+    // Physical input must not remove or disable the screen recognizer.
+    final thirdFinger = await tester.startGesture(center);
+    final fourthFinger =
+        await tester.startGesture(center + const Offset(40, 0));
+    await fourthFinger.moveBy(const Offset(40, 0));
+    await fourthFinger.moveBy(const Offset(40, 0));
+    await fourthFinger.up();
+    await thirdFinger.up();
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(touchScaleEnds, 2);
+    expect(mouseButtons, [kPrimaryMouseButton, kPrimaryMouseButton, 0]);
   });
 }

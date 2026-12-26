@@ -62,6 +62,8 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
   final Widget child;
   final FFI ffi;
   final bool isCamera;
+  // Desktop-input mode uses direct screen touch without changing the saved legacy mode.
+  final bool? touchModeOverride;
   late final InputModel inputModel = ffi.inputModel;
   late final FfiModel ffiModel = ffi.ffiModel;
 
@@ -69,6 +71,7 @@ class RawTouchGestureDetectorRegion extends StatefulWidget {
     required this.child,
     required this.ffi,
     this.isCamera = false,
+    this.touchModeOverride,
   });
 
   @override
@@ -113,7 +116,11 @@ class _RawTouchGestureDetectorRegionState
   FFI get ffi => widget.ffi;
   FfiModel get ffiModel => widget.ffiModel;
   InputModel get inputModel => widget.inputModel;
-  bool get handleTouch => (isDesktop || isWebDesktop) || ffiModel.touchMode;
+  bool get effectiveTouchMode => widget.touchModeOverride ?? ffiModel.touchMode;
+  bool get handleTouch => (isDesktop || isWebDesktop) || effectiveTouchMode;
+
+  Set<PointerDeviceKind>? get _gestureDevices =>
+      isAndroid && !widget.isCamera ? kTouchBasedDeviceKinds : null;
   SessionID get sessionId => ffi.sessionId;
   bool get canvasLocked => isMobile && ffi.canvasModel.locked;
 
@@ -126,7 +133,10 @@ class _RawTouchGestureDetectorRegionState
   }
 
   bool isNotTouchBasedDevice() {
-    return !kTouchBasedDeviceKinds.contains(lastDeviceKind);
+    // On Android the recognizers themselves reject mouse and trackpad events.
+    // A two-finger screen gesture may begin without a preceding tap callback.
+    return _gestureDevices == null &&
+        !kTouchBasedDeviceKinds.contains(lastDeviceKind);
   }
 
   // Mobile, mouse mode.
@@ -212,7 +222,7 @@ class _RawTouchGestureDetectorRegionState
     if (isNotTouchBasedDevice()) {
       return;
     }
-    if (ffiModel.touchMode && ffi.cursorModel.lastIsBlocked) {
+    if (effectiveTouchMode && ffi.cursorModel.lastIsBlocked) {
       return;
     }
     if (handleTouch &&
@@ -313,7 +323,7 @@ class _RawTouchGestureDetectorRegionState
     }
 
     // mobile mouse mode or desktop touch screen
-    final isMobileMouseMode = isMobile && !ffiModel.touchMode;
+    final isMobileMouseMode = isMobile && !effectiveTouchMode;
     // We can't use `d.localPosition` here because it's always (0, 0) on desktop.
     final isDesktopInRemoteRect = (isDesktop || isWebDesktop) &&
         ffi.cursorModel.isInRemoteRect(_doubleFinerTapPosition);
@@ -535,7 +545,7 @@ class _RawTouchGestureDetectorRegionState
       // Official
       TapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<TapGestureRecognizer>(
-              () => TapGestureRecognizer(), (instance) {
+              () => TapGestureRecognizer(supportedDevices: _gestureDevices), (instance) {
         instance
           ..onTapDown = onTapDown
           ..onTapUp = onTapUp
@@ -543,14 +553,14 @@ class _RawTouchGestureDetectorRegionState
       }),
       DoubleTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleTapGestureRecognizer>(
-              () => DoubleTapGestureRecognizer(), (instance) {
+              () => DoubleTapGestureRecognizer(supportedDevices: _gestureDevices), (instance) {
         instance
           ..onDoubleTapDown = onDoubleTapDown
           ..onDoubleTap = onDoubleTap;
       }),
       LongPressGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<LongPressGestureRecognizer>(
-              () => LongPressGestureRecognizer(), (instance) {
+              () => LongPressGestureRecognizer(supportedDevices: _gestureDevices), (instance) {
         instance
           ..onLongPressDown = onLongPressDown
           ..onLongPressUp = onLongPressUp
@@ -560,7 +570,7 @@ class _RawTouchGestureDetectorRegionState
       // Customized
       HoldTapMoveGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<HoldTapMoveGestureRecognizer>(
-              () => HoldTapMoveGestureRecognizer(),
+              () => HoldTapMoveGestureRecognizer(supportedDevices: _gestureDevices),
               (instance) => instance
                 ..onHoldDragStart = onHoldDragStart
                 ..onHoldDragUpdate = onHoldDragUpdate
@@ -568,7 +578,7 @@ class _RawTouchGestureDetectorRegionState
                 ..onHoldDragEnd = onHoldDragEnd),
       DoubleFinerTapGestureRecognizer:
           GestureRecognizerFactoryWithHandlers<DoubleFinerTapGestureRecognizer>(
-              () => DoubleFinerTapGestureRecognizer(), (instance) {
+              () => DoubleFinerTapGestureRecognizer(supportedDevices: _gestureDevices), (instance) {
         instance
           ..onDoubleFinerTap = onDoubleFinerTap
           ..onDoubleFinerTapDown = onDoubleFinerTapDown;
@@ -577,7 +587,8 @@ class _RawTouchGestureDetectorRegionState
           GestureRecognizerFactoryWithHandlers<CustomTouchGestureRecognizer>(
               // The outer RawPointerMouseRegion already forwards trackpad pans.
               () => CustomTouchGestureRecognizer(
-                  allowTrackpadPanZoom: !isAndroid || widget.isCamera),
+                  allowTrackpadPanZoom: !isAndroid || widget.isCamera,
+                  supportedDevices: _gestureDevices),
               (instance) {
         instance.onOneFingerPanStart =
             (DragStartDetails d) => onOneFingerPanStart(context, d);
@@ -602,6 +613,7 @@ class RawPointerMouseRegion extends StatelessWidget {
   final PointerExitEventListener? onExit;
   final PointerDownEventListener? onPointerDown;
   final PointerUpEventListener? onPointerUp;
+  final ValueChanged<PointerPanZoomStartEvent>? onPanZoomStart;
 
   RawPointerMouseRegion({
     this.onEnter,
@@ -609,6 +621,7 @@ class RawPointerMouseRegion extends StatelessWidget {
     this.cursor,
     this.onPointerDown,
     this.onPointerUp,
+    this.onPanZoomStart,
     required this.inputModel,
     required this.child,
   });
@@ -628,7 +641,10 @@ class RawPointerMouseRegion extends StatelessWidget {
       onPointerCancel: isAndroid ? inputModel.onPointCancelImage : null,
       onPointerMove: inputModel.onPointMoveImage,
       onPointerSignal: inputModel.onPointerSignalImage,
-      onPointerPanZoomStart: inputModel.onPointerPanZoomStart,
+      onPointerPanZoomStart: (evt) {
+        onPanZoomStart?.call(evt);
+        inputModel.onPointerPanZoomStart(evt);
+      },
       onPointerPanZoomUpdate: inputModel.onPointerPanZoomUpdate,
       onPointerPanZoomEnd: inputModel.onPointerPanZoomEnd,
       child: MouseRegion(

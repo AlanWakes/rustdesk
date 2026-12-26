@@ -83,6 +83,7 @@ class MainActivity : FlutterActivity() {
         )
         initFlutterChannel(flutterMethodChannel!!)
         initTouchpadDiagnosticsChannel(flutterEngine)
+        initDesktopGesturesChannel(flutterEngine)
         thread {
             try {
                 setCodecInfo()
@@ -92,7 +93,29 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var nativeCtrlKeys = 0
+    private var lastNativeCtrl = false
+    private var desktopGesturesChannel: MethodChannel? = null
+
+    private fun publishNativeCtrl(pressed: Boolean) {
+        if (lastNativeCtrl != pressed) {
+            lastNativeCtrl = pressed
+            desktopGesturesChannel?.invokeMethod("ctrl_state", pressed)
+        }
+    }
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Only retain the two modifier bits, never characters or other keys.
+        val bit = when (event.keyCode) {
+            KeyEvent.KEYCODE_CTRL_LEFT -> 1
+            KeyEvent.KEYCODE_CTRL_RIGHT -> 2
+            else -> 0
+        }
+        if (bit != 0) {
+            if (event.action == KeyEvent.ACTION_DOWN) nativeCtrlKeys = nativeCtrlKeys or bit
+            if (event.action == KeyEvent.ACTION_UP) nativeCtrlKeys = nativeCtrlKeys and bit.inv()
+            publishNativeCtrl(nativeCtrlKeys != 0)
+        }
         if (event.action == KeyEvent.ACTION_DOWN &&
             KeyEvent.isModifierKey(event.keyCode) && currentFocus == null) {
             // Android can drop modifier-first input when the native view has no focus.
@@ -115,6 +138,7 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private var touchpadPinches: TouchpadPinchDispatcher? = null
     private val touchpadContacts = mutableMapOf<Int, TouchpadContactRouter>()
     // Transient origin for an actual single contact. Never written to the diagnostic trace.
     private val touchpadDragOrigins = mutableMapOf<Int, MotionEvent>()
@@ -124,6 +148,23 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (event.source == InputDevice.SOURCE_MOUSE && event.buttonState == 0 &&
+            event.device?.supportsSource(InputDevice.SOURCE_TOUCHPAD) == true) {
+            publishNativeCtrl(nativeCtrlKeys != 0 || nativeControlPressed(event))
+        }
+        if (touchpadPinches?.handle(event, hasWindowFocus()) {
+                val ending = touchpadContacts.remove(event.deviceId)
+                    ?.route(TouchpadContactRouter.Action.CANCEL,
+                        TouchpadContactRouter.Gesture.SINGLE, false)
+                    ?.filter { it != TouchpadContactRouter.Route.ORIGINAL }.orEmpty()
+                if (ending.isNotEmpty()) dispatchTouchpadRoutes(event, ending)
+                clearTouchpadDragOrigin(event.deviceId)
+            } == true) {
+            TouchpadDiagnostics.record(event, "touch") {
+                "${touchpadPinches?.lastRoute ?: "PINCH"} ctrl=${nativeControlPressed(event)} focus=${hasWindowFocus()}"
+            }
+            return true
+        }
         if (!isTouchpadContact(event)) {
             // A pinch may add a pointer before the single-pointer router sees its new
             // classification. Terminate any synthetic primary press first.
@@ -161,7 +202,8 @@ class MainActivity : FlutterActivity() {
             }
         }
         TouchpadDiagnostics.record(event, "touch") {
-            "gesture=$gesture routes=" + (if (routes.isEmpty()) "NONE" else routes.joinToString(","))
+            "gesture=$gesture routes=" + (if (routes.isEmpty()) "NONE" else routes.joinToString(",")) +
+                " ctrl=${nativeControlPressed(event)} focus=${hasWindowFocus()}"
         }
         if (action == TouchpadContactRouter.Action.UP ||
             action == TouchpadContactRouter.Action.CANCEL) {
@@ -378,7 +420,43 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun initDesktopGesturesChannel(flutterEngine: FlutterEngine) {
+        val channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, DESKTOP_GESTURES_CHANNEL)
+        desktopGesturesChannel = channel
+        val dispatcher = TouchpadPinchDispatcher(
+            viewOrigin = {
+                IntArray(2).also { position ->
+                    findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)
+                        ?.getLocationOnScreen(position)
+                }
+            },
+            emit = { phase, args -> channel.invokeMethod("pinch_$phase", args) }
+        )
+        touchpadPinches = dispatcher
+        channel.setMethodCallHandler { call, result ->
+            if (call.method == "set_active") {
+                dispatcher.setActive(call.arguments == true)
+                channel.invokeMethod("ctrl_state", lastNativeCtrl)
+                result.success(null)
+            } else {
+                result.notImplemented()
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) {
+            nativeCtrlKeys = 0
+            publishNativeCtrl(false)
+            touchpadPinches?.cancelAll()
+        }
+    }
+
     override fun onDestroy() {
+        touchpadPinches?.setActive(false)
+        touchpadPinches = null
+        desktopGesturesChannel = null
         touchpadDragOrigins.values.forEach { it.recycle() }
         touchpadDragOrigins.clear()
         touchpadContacts.clear()

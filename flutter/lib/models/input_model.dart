@@ -19,6 +19,7 @@ import '../../models/shortcut_model.dart';
 import '../../models/state_model.dart';
 import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import 'input_modifier_utils.dart';
+import 'android_desktop_gestures.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
 import '../common.dart';
@@ -452,6 +453,12 @@ class InputModel {
   double _mobileDeltaRemainderY = 0.0;
 
   var _lastScale = 1.0;
+  bool _trackpadSawModifier = false;
+  // Optional native Ctrl state survives a Flutter FocusNode change.
+  bool nativeDesktopControl = false;
+  bool get desktopControlPressed => nativeDesktopControl ||
+      HardwareKeyboard.instance.isControlPressed;
+  bool _trackpadScaleSent = false;
 
   bool _pointerMovedAfterEnter = false;
   bool _pointerInsideImage = false;
@@ -1637,8 +1644,34 @@ class InputModel {
       defaultTargetPlatform == TargetPlatform.android &&
       peerPlatform == kPeerPlatformAndroid;
 
+  bool get _androidDesktopScroll =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+
+  // Read the physical keyboard at the point of dispatch. Each individual
+  // scroll message carries the modifiers, even if the focus manager released
+  // a keyboard key remotely between two gestures.
+  Map<String, String> _scrollMessage(String type, int x, int y) {
+    if (!_androidDesktopScroll) {
+      return {'type': type, 'x': '$x', 'y': '$y'};
+    }
+    final keyboard = HardwareKeyboard.instance;
+    return androidDesktopScroll(type: type, x: x, y: y,
+        ctrl: desktopControlPressed, shift: keyboard.isShiftPressed,
+        alt: keyboard.isAltPressed, command: keyboard.isMetaPressed);
+  }
+
+  // A pinch with Ctrl is wheel zoom on the controlled computer, not canvas zoom.
+  void sendDesktopPinchWheel(int steps) {
+    if (steps == 0 || isViewOnly || isViewCamera || !keyboardPerm ||
+        peerPlatform == kPeerPlatformAndroid) return;
+    bind.sessionSendMouse(sessionId: sessionId, msg: json.encode(
+        androidDesktopScroll(type: 'wheel', x: 0, y: steps, ctrl: true)));
+  }
+
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
     _lastScale = 1.0;
+    _trackpadSawModifier = false;
+    _trackpadScaleSent = false;
     _stopFling = true;
     if (_deferAndroidPanStart) {
       _trackpadLastDelta = Offset.zero;
@@ -1660,6 +1693,7 @@ class InputModel {
       _lastScale = e.scale;
 
       if (scale != 0) {
+        _trackpadScaleSent = true;
         bind.sessionSendPointer(
             sessionId: sessionId,
             msg: json.encode(
@@ -1713,9 +1747,12 @@ class InputModel {
             controlPosition: controlPosition);
       } else {
         if (isViewCamera) return;
-        bind.sessionSendMouse(
-            sessionId: sessionId,
-            msg: '{"type": "trackpad", "x": "$x", "y": "$y"}');
+        final message = _scrollMessage('trackpad', x, y);
+        if (_androidDesktopScroll && message.keys.any(
+            (key) => const {'ctrl', 'shift', 'alt', 'command'}.contains(key))) {
+          _trackpadSawModifier = true;
+        }
+        bind.sessionSendMouse(sessionId: sessionId, msg: json.encode(message));
       }
     }
   }
@@ -1801,12 +1838,20 @@ class InputModel {
       return;
     }
 
-    bind.sessionSendPointer(
-        sessionId: sessionId,
-        msg: json.encode(
-            PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
+    // A pure Android pan never started a remote scale stream.
+    if (!_androidDesktopScroll || _trackpadScaleSent) {
+      bind.sessionSendPointer(
+          sessionId: sessionId,
+          msg: json.encode(
+              PointerEventToRust(kPointerEventKindTouch, 'scale', 0).toJson()));
+    }
 
     waitLastFlingDone();
+    if (_androidDesktopScroll && _trackpadSawModifier) {
+      // Do not continue a zoom gesture as ordinary inertial scrolling after Ctrl up.
+      _trackpadLastDelta = Offset.zero;
+      return;
+    }
     _stopFling = false;
 
     // 2.0 is an experience value
@@ -2083,7 +2128,7 @@ class InputModel {
       }
       bind.sessionSendMouse(
           sessionId: sessionId,
-          msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
+          msg: json.encode(_scrollMessage('wheel', dx, dy)));
     }
   }
 

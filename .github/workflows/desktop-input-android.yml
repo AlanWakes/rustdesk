@@ -15,7 +15,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   VERSION: "1.5.5"
-  ALPHA: "5"
+  ALPHA: "6"
   ANDROID_VERSION_CODE_OFFSET: "70"
   ARM64_SPLIT_VERSION_CODE_OFFSET: "2000"
   NDK_VERSION: "r28c"
@@ -38,7 +38,7 @@ jobs:
           code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
           # Flutter --split-per-abi adds 2000 to the ARM64 base build number.
           apk_code=$((code + ARM64_SPLIT_VERSION_CODE_OFFSET))
-          if (( apk_code <= 2077 || apk_code > 2100000000 )); then
+          if (( apk_code <= 2078 || apk_code > 2100000000 )); then
             echo "::error::Android versionCode must exceed the previous build and stay in the supported range"
             exit 1
           fi
@@ -238,7 +238,7 @@ jobs:
             ;;
           esac
 
-      - name: Run native touchpad contact and trace tests
+      - name: Run native touchpad contact, pinch and trace tests
         shell: bash
         run: |
           TEST_OUT="$(mktemp -d)"
@@ -246,14 +246,17 @@ jobs:
             flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadContactRouter.java \
             flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadContactRouterTest.java \
             flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadTraceBuffer.java \
-            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadTraceBufferTest.java
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadTraceBufferTest.java \
+            flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadPinchSpan.java \
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadPinchSpanTest.java
           java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadContactRouterTest
           java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadTraceBufferTest
+          java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadPinchSpanTest
           rm -rf "$TEST_OUT"
 
       - name: Run Android trackpad, cursor and diagnostics regression tests
         working-directory: flutter
-        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart test/touchpad_diagnostics_page_test.dart
+        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart test/touchpad_diagnostics_page_test.dart test/android_desktop_gestures_test.dart
 
       - name: Build rustdesk
         shell: bash

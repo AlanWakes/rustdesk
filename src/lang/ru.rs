@@ -834,5 +834,10 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Enable Unicode input", "Включить ввод Unicode"),
         ("unicode-input-tip", "Перехватывать текст Unicode, отправляемый такими инструментами, как KeePassXC Auto-Type. Требуется источник ввода 1."),
         ("Remote terminal access requires an active desktop session", "Для удалённого доступа к терминалу нужен активный сеанс рабочего стола"),
+        ("Input mode", "Режим управления"),
+        ("Keyboard and touchpad", "Клавиатура и тачпад"),
+        ("Screen mouse mode", "Эмуляция мыши"),
+        ("Gesture help", "Справка по жестам"),
+        ("Scroll with two fingers. Pinch to zoom the canvas. Hold Ctrl while pinching to zoom on the remote computer.", "Прокрутка двумя пальцами. Сведение и разведение пальцев меняет масштаб изображения. Удерживайте Ctrl для масштабирования на удалённом компьютере."),
     ].iter().cloned().collect();
 }

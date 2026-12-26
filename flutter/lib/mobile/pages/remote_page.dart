@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_hbb/common/shared_state.dart';
 import 'package:flutter_hbb/common/widgets/toolbar.dart';
@@ -10,6 +11,7 @@ import 'package:flutter_hbb/mobile/widgets/floating_mouse.dart';
 import 'package:flutter_hbb/mobile/widgets/floating_mouse_widgets.dart';
 import 'package:flutter_hbb/mobile/widgets/gesture_help.dart';
 import 'package:flutter_hbb/models/chat_model.dart';
+import 'package:flutter_hbb/models/android_desktop_gestures.dart';
 import 'package:flutter_keyboard_visibility/flutter_keyboard_visibility.dart';
 import 'package:flutter_svg/svg.dart';
 import 'package:get/get.dart';
@@ -28,6 +30,10 @@ import '../widgets/dialog.dart';
 import '../widgets/custom_scale_widget.dart';
 
 final initText = '1' * 1024;
+
+enum _AndroidInputChoice { mouse, touch, desktop, help }
+
+const _desktopInputOption = 'android-desktop-input-mode';
 
 // Workaround for Android (default input method, Microsoft SwiftKey keyboard) when using physical keyboard.
 // When connecting a physical keyboard, `KeyEvent.physicalKey.usbHidUsage` are wrong is using Microsoft SwiftKey keyboard.
@@ -104,6 +110,15 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final FocusNode _mobileFocusNode = FocusNode();
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
+  bool _useDesktopInput = true;
+  final _inputModeRevision = 0.obs;
+  bool get _desktopInput =>
+      isAndroid && _useDesktopInput && !gFFI.ffiModel.isPeerAndroid;
+  final _desktopCanvasKey = GlobalKey();
+  static const _desktopGestures = MethodChannel('rustdesk/desktop_input_gestures');
+  final _wheelZoom = DesktopPinchZoom();
+  Offset? _pinchAnchor;
+  bool _remotePinch = false;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -123,6 +138,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    if (isAndroid) {
+      _useDesktopInput = bind.mainGetLocalOption(key: _desktopInputOption) != 'N';
+      _desktopGestures.setMethodCallHandler(_onDesktopGesture);
+      _enableDesktopGestures(false);
+    }
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
@@ -154,6 +174,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       _disableAndroidSoftKeyboard(
           isKeyboardVisible: keyboardVisibilityController.isVisible);
+      if (isAndroid && mounted) _enableDesktopGestures(_desktopInput);
       // Seed shortcut action callbacks once the session is ready, so that
       // global keyboard shortcuts work even if the user never opens the
       // toolbar menu. The returned list is intentionally discarded — the
@@ -187,6 +208,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    if (isAndroid) {
+      _desktopGestures.setMethodCallHandler(null);
+      inputModel.nativeDesktopControl = false;
+      _enableDesktopGestures(false);
+    }
+    _pinchAnchor = null;
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -228,7 +255,143 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+      if (isAndroid) _enableDesktopGestures(_desktopInput);
+    } else if (isAndroid) {
+      _pinchAnchor = null;
+      inputModel.nativeDesktopControl = false;
+      _enableDesktopGestures(false);
     }
+  }
+
+  void _enableDesktopGestures(bool enabled) {
+    unawaited(_desktopGestures.invokeMethod<void>('set_active', enabled)
+        .catchError((Object error) {
+      debugPrint('Unable to configure Android desktop gestures: $error');
+    }));
+  }
+
+  Offset? _canvasPoint(Offset global) {
+    if (!mounted || ModalRoute.of(context)?.isCurrent == false ||
+        _showGestureHelp || _showEdit ||
+        !gFFI.ffiModel.pi.isSet.value ||
+        gFFI.ffiModel.waitForFirstImage.value) return null;
+    final box = _desktopCanvasKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+    final local = box.globalToLocal(global);
+    if (!(Offset.zero & box.size).contains(local) ||
+        gFFI.cursorModel.shouldBlock(local.dx, local.dy)) return null;
+    return local;
+  }
+
+  void _restoreDesktopPointerFocus(Offset global) {
+    if (isAndroid && !_physicalFocusNode.hasPrimaryFocus &&
+        _canvasPoint(global) != null) {
+      _physicalFocusNode.requestFocus();
+    }
+  }
+
+  Future<dynamic> _onDesktopGesture(MethodCall call) async {
+    if (call.method == 'ctrl_state') {
+      if (mounted && call.arguments is bool) {
+        inputModel.nativeDesktopControl = call.arguments as bool;
+      }
+      return;
+    }
+    if (call.method == 'pinch_end') {
+      _pinchAnchor = null;
+      _wheelZoom.reset();
+      return;
+    }
+    if (!mounted || !_desktopInput) return;
+    final args = call.arguments;
+    if (args is! Map) return;
+    final control = args['ctrl'] == true || inputModel.desktopControlPressed;
+    if (call.method == 'pinch_begin') {
+      _pinchAnchor = null;
+      _wheelZoom.reset();
+      final x = args['x'];
+      final y = args['y'];
+      if (x is! num || y is! num || !x.isFinite || !y.isFinite) return;
+      final pixelRatio = MediaQuery.of(context).devicePixelRatio;
+      final global = Offset(x.toDouble() / pixelRatio, y.toDouble() / pixelRatio);
+      _pinchAnchor = _canvasPoint(global);
+      _remotePinch = control;
+      if (_pinchAnchor != null && control) _restoreDesktopPointerFocus(global);
+      return;
+    }
+    if (call.method != 'pinch_update') return;
+    final anchor = _pinchAnchor;
+    final ratio = args['ratio'];
+    if (anchor == null || ratio is! num || !ratio.isFinite || ratio <= 0) return;
+    if (ModalRoute.of(context)?.isCurrent == false || _showGestureHelp ||
+        _showEdit || gFFI.cursorModel.shouldBlock(anchor.dx, anchor.dy)) {
+      _pinchAnchor = null;
+      return;
+    }
+    // Lock the interpretation at gesture start; releasing Ctrl mid-gesture
+    // stops remote zoom instead of suddenly scaling the local canvas.
+    if (_remotePinch) {
+      if (!control) {
+        _pinchAnchor = null;
+        return;
+      }
+      inputModel.sendDesktopPinchWheel(_wheelZoom.wheelSteps(ratio.toDouble()));
+    } else if (!gFFI.canvasModel.locked) {
+      gFFI.canvasModel.updateScale(ratio.toDouble().clamp(0.25, 4.0).toDouble(),
+          anchor);
+    }
+  }
+
+  _AndroidInputChoice get _androidInputChoice => _desktopInput
+      ? _AndroidInputChoice.desktop
+      : (gFFI.ffiModel.touchMode ? _AndroidInputChoice.touch : _AndroidInputChoice.mouse);
+
+  void _selectAndroidInput(_AndroidInputChoice choice) {
+    if (choice == _AndroidInputChoice.help) {
+      setState(() => _showGestureHelp = true);
+      return;
+    }
+    final desktop = choice == _AndroidInputChoice.desktop;
+    final touch = choice == _AndroidInputChoice.touch;
+    setState(() {
+      _showGestureHelp = false;
+      _useDesktopInput = desktop;
+      if (!desktop && gFFI.ffiModel.touchMode != touch) {
+        gFFI.ffiModel.toggleTouchMode();
+      }
+    });
+    _inputModeRevision.value++;
+    if (!desktop) {
+      bind.mainSetLocalOption(key: kOptionTouchMode, value: touch ? 'Y' : 'N');
+    }
+    bind.mainSetLocalOption(key: _desktopInputOption, value: desktop ? 'Y' : 'N');
+    if (desktop || touch) inputModel.setRelativeMouseMode(false);
+    _pinchAnchor = null;
+    _wheelZoom.reset();
+    _enableDesktopGestures(desktop);
+    if (!_showEdit) _physicalFocusNode.requestFocus();
+  }
+
+  Widget _androidInputMenu() {
+    return PopupMenuButton<_AndroidInputChoice>(
+      tooltip: translate('Input mode'),
+      icon: Icon(_desktopInput ? Icons.keyboard :
+          (gFFI.ffiModel.touchMode ? Icons.touch_app : Icons.mouse),
+          color: Colors.white),
+      initialValue: _androidInputChoice,
+      onSelected: _selectAndroidInput,
+      itemBuilder: (context) => [
+        PopupMenuItem(value: _AndroidInputChoice.desktop,
+            child: Text(translate('Keyboard and touchpad'))),
+        PopupMenuItem(value: _AndroidInputChoice.touch,
+            child: Text(translate('Touch mode'))),
+        PopupMenuItem(value: _AndroidInputChoice.mouse,
+            child: Text(translate('Screen mouse mode'))),
+        const PopupMenuDivider(),
+        PopupMenuItem(value: _AndroidInputChoice.help,
+            child: Text(translate('Gesture help'))),
+      ],
+    );
   }
 
   // For client side
@@ -565,16 +728,21 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   gFFI.canvasModel.updateViewStyle();
                                 });
                               }
-                              return Container(
+                              Widget mobileCanvas(int? revision) => Container(
+                                key: revision == null ? null : ValueKey(revision),
                                 color: MyTheme.canvasColor,
                                 child: withKeyHelpTools(
-                                    inputModel.isPhysicalMouse.value
+                                    !isAndroid && inputModel.isPhysicalMouse.value
                                         ? getBodyForMobile()
                                         : RawTouchGestureDetectorRegion(
                                             child: getBodyForMobile(),
                                             ffi: gFFI,
+                                            touchModeOverride: _desktopInput ? true : null,
                                           )),
                               );
+                              return isAndroid
+                                  ? Obx(() => mobileCanvas(_inputModeRevision.value))
+                                  : mobileCanvas(null);
                             }),
                           ),
                   );
@@ -596,6 +764,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
            relativeMouse: inputModel.relativeMouseMode.value,
            keyboardEnabled: ffiModel.keyboard),
       inputModel: inputModel,
+      onPointerDown: (evt) {
+        if (evt.kind == PointerDeviceKind.mouse) {
+          _restoreDesktopPointerFocus(evt.position);
+        }
+      },
+      onPanZoomStart: (evt) => _restoreDesktopPointerFocus(evt.position),
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
       child: gFFI.ffiModel.pi.isSet.isTrue
@@ -660,14 +834,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               if (bind.mainGetBuildinOption(
                                       key: kOptionHideToolbarKeyboardSettings) !=
                                   'Y')
-                                IconButton(
-                                  color: Colors.white,
-                                  icon: Icon(gFFI.ffiModel.touchMode
-                                      ? Icons.touch_app
-                                      : Icons.mouse),
-                                  onPressed: () => setState(
-                                      () => _showGestureHelp = !_showGestureHelp),
-                                ),
+                                isAndroid
+                                    ? _androidInputMenu()
+                                    : IconButton(
+                                        color: Colors.white,
+                                        icon: Icon(gFFI.ffiModel.touchMode
+                                            ? Icons.touch_app
+                                            : Icons.mouse),
+                                        onPressed: () => setState(
+                                            () => _showGestureHelp = !_showGestureHelp),
+                                      ),
                             ]) +
                   (isWeb
                       ? []
@@ -742,7 +918,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               ? CursorPaint(widget.id)
               : const SizedBox.shrink();
         }),
-        if (gFFI.ffiModel.touchMode)
+        if (gFFI.ffiModel.touchMode && !_desktopInput)
           FloatingMouse(
             ffi: gFFI,
           ),
@@ -750,6 +926,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getBodyForMobile() {
     return Container(
+        key: isAndroid ? _desktopCanvasKey : null,
         color: MyTheme.canvasColor,
         child: Stack(children: () {
           final paints = [
@@ -792,7 +969,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           ];
           // Holding a virtual button while another finger drags needs both pointers in the canvas
           // recognizers (isSpecialHoldDragActive), so these stay inside the gesture region.
-          if (!gFFI.ffiModel.touchMode) {
+          if (!gFFI.ffiModel.touchMode && !_desktopInput) {
             paints.add(FloatingMouseWidgets(
               ffi: gFFI,
             ));
@@ -978,6 +1155,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   /// aka changeTouchMode
   BottomAppBar getGestureHelp() {
+    if (_desktopInput) {
+      return BottomAppBar(child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Text(translate('Scroll with two fingers. Pinch to zoom the canvas. Hold Ctrl while pinching to zoom on the remote computer.')),
+      ));
+    }
     return BottomAppBar(
         child: SingleChildScrollView(
             controller: ScrollController(),
@@ -986,6 +1169,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
               touchMode: gFFI.ffiModel.touchMode,
               onTouchModeChange: (t) {
                 gFFI.ffiModel.toggleTouchMode();
+                _inputModeRevision.value++;
                 final v = gFFI.ffiModel.touchMode ? 'Y' : 'N';
                 bind.mainSetLocalOption(key: kOptionTouchMode, value: v);
               },
