@@ -438,6 +438,48 @@ class InputModel {
   bool _trackpadSawModifier = false;
   // Optional native Ctrl state survives a Flutter FocusNode change.
   bool nativeDesktopControl = false;
+  bool _desktopKeyboardCaptureTracking = false;
+  // Only USB HID identities of currently held keys, in memory, never text/logs.
+  final _desktopCapturedMapKeys = DesktopCapturedKeys();
+
+  void setDesktopKeyboardCaptureTracking(bool active) {
+    if (_desktopKeyboardCaptureTracking == active) return;
+    _desktopKeyboardCaptureTracking = active;
+    if (!active) {
+      // Release non-modifiers first, so e.g. Win+E cannot leave E held.
+      for (final key in _desktopCapturedMapKeys.takeOrdinary()) {
+        newKeyboardMode('', key, false, false);
+      }
+      releaseHeldKeys();
+      // A modifier not represented in Flutter's logical-key tracker still
+      // needs a matching release. The remote session may reject revoked input.
+      for (final key in _desktopCapturedMapKeys.takeRemaining()) {
+        newKeyboardMode('', key, false, false);
+      }
+      toReleaseKeys.reset();
+      toReleaseRawKeys.reset();
+    }
+  }
+
+  void prepareAndroidDesktopInput() {
+    if (!isAndroid) return;
+    // Request the OS wheel factor before the first scroll rather than lazily
+    // starting the asynchronous platform request during the first wheel event.
+    if (_androidScrollFactor == null && _androidScrollFactorReadCompleted) {
+      // A cold or temporarily unavailable channel can be retried at readiness.
+      _androidScrollFactorRead = null;
+      _androidScrollFactorReadCompleted = false;
+    }
+    _androidWheelScrollFactor();
+    _wheelNotchParts.reset();
+    _lastAndroidWheelModifiers = null;
+    _lastWheelTsUs = 0;
+    _stopFling = true;
+    _flingTimer?.cancel();
+    _fling = false;
+    _trackpadLastDelta = Offset.zero;
+    _trackpadScrollUnsent = Offset.zero;
+  }
   bool get desktopControlPressed => nativeDesktopControl ||
       HardwareKeyboard.instance.isControlPressed;
   bool _trackpadScaleSent = false;
@@ -459,6 +501,7 @@ class InputModel {
   static final _windowsWheelScrollLines = getWindowsWheelScrollLines();
   static final _linuxGdkX11 = isLinuxGdkX11();
   static Future<void>? _androidScrollFactorRead;
+  static bool _androidScrollFactorReadCompleted = false;
   static double? _androidScrollFactor;
 
   // Wheel acceleration thresholds.
@@ -964,9 +1007,18 @@ class InputModel {
             mapMode: true);
       }
       // FIXME: e.character is wrong for dead keys, eg: ^ in de
+      final usbHid = e.physicalKey.usbHidUsage & 0xFFFF;
+      if (isAndroid) {
+        if (e is KeyUpEvent) {
+          _desktopCapturedMapKeys.release(usbHid);
+        } else if (_desktopKeyboardCaptureTracking && keyboardPerm &&
+            (e is KeyDownEvent || e is KeyRepeatEvent)) {
+          _desktopCapturedMapKeys.press(usbHid);
+        }
+      }
       newKeyboardMode(
           e.character ?? '',
-          e.physicalKey.usbHidUsage & 0xFFFF,
+          usbHid,
           // Show repeat event be converted to "release+press" events?
           e is KeyDownEvent || e is KeyRepeatEvent,
           iosCapsLock);
@@ -2289,8 +2341,12 @@ class InputModel {
   static double? _androidWheelScrollFactor() {
     _androidScrollFactorRead ??= platformFFI
         .invokeMethodWithResult<double>('get_scroll_factor')
-        .then((v) => _androidScrollFactor = v,
-            onError: (_) => _androidScrollFactorRead = null);
+        .then<void>((v) {
+          if (v != null && v.isFinite && v > 0) _androidScrollFactor = v;
+        }, onError: (Object _) {})
+        .whenComplete(() {
+          _androidScrollFactorReadCompleted = true;
+        });
     return _androidScrollFactor;
   }
 

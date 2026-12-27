@@ -838,6 +838,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Keyboard and touchpad", "Клавиатура и тачпад"),
         ("Screen mouse mode", "Эмуляция мыши"),
         ("Gesture help", "Справка по жестам"),
+        ("Capture system keyboard shortcuts", "Перехватывать системные сочетания клавиш"),
+        ("System keyboard capture unavailable", "Перехват системных сочетаний недоступен"),
         ("Scroll with two fingers. Pinch to zoom the canvas. Hold Ctrl while pinching to zoom on the remote computer.", "Прокрутка двумя пальцами. Сведение и разведение пальцев меняет масштаб изображения. Удерживайте Ctrl для масштабирования на удалённом компьютере."),
         ("IP blacklisting", "Чёрный список IP-адресов"),
         ("ip_blacklist_tip", "Заблокированные IP-адреса и подсети CIDR отклоняются, даже если они входят в белый список."),

@@ -18,6 +18,41 @@ class DesktopPinchZoom {
   }
 }
 
+/// Capture is an opt-in for the current interactive remote session, not the app.
+bool shouldCaptureDesktopKeyboard({
+  required bool supported,
+  required bool optedIn,
+  required bool desktopMode,
+  required bool sessionReady,
+  required bool canControl,
+  required bool appResumed,
+  required bool routeCurrent,
+  required bool canvasFocused,
+  required bool localUiActive,
+}) =>
+    supported && optedIn && desktopMode && sessionReady && canControl &&
+    appResumed && routeCurrent && canvasFocused && !localUiActive;
+
+/// Holds only currently pressed USB HID usages while capture is enabled.
+class DesktopCapturedKeys {
+  final Set<int> _held = <int>{};
+
+  void press(int key) { _held.add(key); }
+  void release(int key) { _held.remove(key); }
+
+  List<int> takeOrdinary() {
+    final ordinary = _held.where((key) => key < 0xe0 || key > 0xe7).toList();
+    _held.removeAll(ordinary);
+    return ordinary;
+  }
+
+  List<int> takeRemaining() {
+    final remaining = _held.toList();
+    _held.clear();
+    return remaining;
+  }
+}
+
 /// RustDesk's mouse protocol uses presence of string-valued modifier fields.
 Map<String, String> androidDesktopScroll({
   required String type,

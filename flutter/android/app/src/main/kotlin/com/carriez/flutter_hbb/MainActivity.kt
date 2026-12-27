@@ -96,6 +96,61 @@ class MainActivity : FlutterActivity() {
     private var nativeCtrlKeys = 0
     private var lastNativeCtrl = false
     private var desktopGesturesChannel: MethodChannel? = null
+    private val keyboardCaptureGate = DesktopKeyboardCaptureGate()
+    private var keyboardCaptureActive = false
+
+    // A public Android 36.1 API, resolved by name to retain the current 36.0
+    // compile SDK and older-device compatibility. No hidden Samsung API.
+    private val keyboardCaptureMethod by lazy {
+        if (Build.VERSION.SDK_INT < 36 ||
+            checkSelfPermission("android.permission.CAPTURE_KEYBOARD") !=
+                android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            null
+        } else {
+            try {
+                WindowManager.LayoutParams::class.java.getMethod(
+                    "setKeyboardCaptureEnabled", java.lang.Boolean.TYPE)
+            } catch (_: ReflectiveOperationException) {
+                null
+            } catch (_: SecurityException) {
+                null
+            }
+        }
+    }
+
+    private fun updateKeyboardCapture(): Boolean {
+        val method = keyboardCaptureMethod
+        val wanted = keyboardCaptureGate.shouldCapture(method != null)
+        if (wanted == keyboardCaptureActive) return keyboardCaptureActive
+        if (method == null) return false
+        try {
+            val attributes = window.attributes
+            method.invoke(attributes, wanted)
+            window.attributes = attributes
+            keyboardCaptureActive = wanted
+            desktopGesturesChannel?.invokeMethod("keyboard_capture_state", wanted)
+        } catch (error: Exception) {
+            // Never log key events or typed content.
+            Log.w(logTag, "Focused-window keyboard capture unavailable", error)
+            if (wanted) {
+                keyboardCaptureGate.setRequested(false)
+            }
+        }
+        return keyboardCaptureActive
+    }
+
+    override fun onResume() {
+        super.onResume()
+        keyboardCaptureGate.setResumed(true)
+        keyboardCaptureGate.setFocused(hasWindowFocus())
+        updateKeyboardCapture()
+    }
+
+    override fun onPause() {
+        keyboardCaptureGate.setResumed(false)
+        updateKeyboardCapture()
+        super.onPause()
+    }
 
     private fun publishNativeCtrl(pressed: Boolean) {
         if (lastNativeCtrl != pressed) {
@@ -434,18 +489,27 @@ class MainActivity : FlutterActivity() {
         )
         touchpadPinches = dispatcher
         channel.setMethodCallHandler { call, result ->
-            if (call.method == "set_active") {
-                dispatcher.setActive(call.arguments == true)
-                channel.invokeMethod("ctrl_state", lastNativeCtrl)
-                result.success(null)
-            } else {
-                result.notImplemented()
+            when (call.method) {
+                "set_active" -> {
+                    dispatcher.setActive(call.arguments == true)
+                    channel.invokeMethod("ctrl_state", lastNativeCtrl)
+                    result.success(null)
+                }
+                "keyboard_capture_supported" -> result.success(keyboardCaptureMethod != null)
+                "set_keyboard_capture" -> {
+                    keyboardCaptureGate.setRequested(call.arguments == true)
+                    keyboardCaptureGate.setFocused(hasWindowFocus())
+                    result.success(updateKeyboardCapture())
+                }
+                else -> result.notImplemented()
             }
         }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
+        keyboardCaptureGate.setFocused(hasFocus)
+        updateKeyboardCapture()
         if (!hasFocus) {
             nativeCtrlKeys = 0
             publishNativeCtrl(false)
@@ -454,6 +518,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        keyboardCaptureGate.setRequested(false)
+        updateKeyboardCapture()
         touchpadPinches?.setActive(false)
         touchpadPinches = null
         desktopGesturesChannel = null

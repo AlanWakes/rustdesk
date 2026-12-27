@@ -31,7 +31,7 @@ import '../widgets/custom_scale_widget.dart';
 
 final initText = '1' * 1024;
 
-enum _AndroidInputChoice { mouse, touch, desktop, help }
+enum _AndroidInputChoice { mouse, touch, desktop, help, keyboardCapture }
 
 const _desktopInputOption = 'android-desktop-input-mode';
 
@@ -120,6 +120,16 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   Offset? _pinchAnchor;
   bool _remotePinch = false;
 
+  // Opt in per connection. Merely installing this version never captures keys.
+  bool _keyboardCaptureSupported = false;
+  bool _keyboardCaptureOptIn = false;
+  bool _keyboardCaptureRequested = false;
+  bool _captureSyncQueued = false;
+  bool _desktopDisposing = false;
+  bool _desktopAppResumed = true;
+  int _keyboardCaptureRevision = 0;
+  Worker? _desktopReadyWorker;
+
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
 
@@ -142,6 +152,22 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _useDesktopInput = bind.mainGetLocalOption(key: _desktopInputOption) != 'N';
       _desktopGestures.setMethodCallHandler(_onDesktopGesture);
       _enableDesktopGestures(false);
+      _desktopAppResumed = WidgetsBinding.instance.lifecycleState == null ||
+          WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+      _physicalFocusNode.addListener(_onDesktopKeyboardFocus);
+      gFFI.ffiModel.addListener(_queueKeyboardCaptureSync);
+      _desktopReadyWorker = ever(gFFI.ffiModel.waitForFirstImage, (bool waiting) {
+        if (!mounted || _desktopDisposing) return;
+        if (waiting) {
+          _requestDesktopKeyboardCapture(false);
+          _enableDesktopGestures(false);
+          _pinchAnchor = null;
+          _wheelZoom.reset();
+        }
+        _queueKeyboardCaptureSync();
+      });
+      inputModel.prepareAndroidDesktopInput();
+      unawaited(_readKeyboardCaptureSupport());
     }
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
@@ -174,7 +200,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       _disableAndroidSoftKeyboard(
           isKeyboardVisible: keyboardVisibilityController.isVisible);
-      if (isAndroid && mounted) _enableDesktopGestures(_desktopInput);
+      if (isAndroid && mounted && !_desktopDisposing) {
+        inputModel.prepareAndroidDesktopInput();
+        _enableDesktopGestures(_desktopInput && _desktopAppResumed);
+        _queueKeyboardCaptureSync();
+      }
       // Seed shortcut action callbacks once the session is ready, so that
       // global keyboard shortcuts work even if the user never opens the
       // toolbar menu. The returned list is intentionally discarded — the
@@ -209,6 +239,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   Future<void> dispose() async {
     if (isAndroid) {
+      _desktopDisposing = true;
+      _physicalFocusNode.removeListener(_onDesktopKeyboardFocus);
+      gFFI.ffiModel.removeListener(_queueKeyboardCaptureSync);
+      _desktopReadyWorker?.dispose();
+      _requestDesktopKeyboardCapture(false);
+      inputModel.setDesktopKeyboardCaptureTracking(false);
       _desktopGestures.setMethodCallHandler(null);
       inputModel.nativeDesktopControl = false;
       _enableDesktopGestures(false);
@@ -253,14 +289,91 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (isAndroid) _desktopAppResumed = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
-      if (isAndroid) _enableDesktopGestures(_desktopInput);
+      if (isAndroid) {
+        _enableDesktopGestures(_desktopInput &&
+            !gFFI.ffiModel.waitForFirstImage.value);
+        _queueKeyboardCaptureSync();
+      }
     } else if (isAndroid) {
+      _requestDesktopKeyboardCapture(false);
       _pinchAnchor = null;
       inputModel.nativeDesktopControl = false;
       _enableDesktopGestures(false);
     }
+  }
+
+  Future<void> _readKeyboardCaptureSupport() async {
+    try {
+      final supported = await _desktopGestures.invokeMethod<bool>(
+          'keyboard_capture_supported');
+      if (mounted && !_desktopDisposing) {
+        setState(() => _keyboardCaptureSupported = supported == true);
+      }
+    } on PlatformException {
+      // Gracefully leave system shortcuts local.
+    } on MissingPluginException {
+      // No capture API on this build.
+    }
+  }
+
+  void _onDesktopKeyboardFocus() {
+    if (!_physicalFocusNode.hasPrimaryFocus) {
+      _requestDesktopKeyboardCapture(false);
+    } else {
+      _queueKeyboardCaptureSync();
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    // Register a dependency so a local route/dialog cannot keep capture active.
+    ModalRoute.of(context);
+    _queueKeyboardCaptureSync();
+  }
+
+  void _queueKeyboardCaptureSync() {
+    if (!isAndroid || !mounted || _desktopDisposing || _captureSyncQueued) return;
+    _captureSyncQueued = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _captureSyncQueued = false;
+      if (!mounted || _desktopDisposing) return;
+      final ffi = gFFI.ffiModel;
+      _requestDesktopKeyboardCapture(shouldCaptureDesktopKeyboard(
+        supported: _keyboardCaptureSupported,
+        optedIn: _keyboardCaptureOptIn,
+        desktopMode: _desktopInput,
+        sessionReady: ffi.pi.isSet.value && !ffi.waitForFirstImage.value,
+        canControl: ffi.keyboard && !ffi.viewOnly && !inputModel.isViewCamera,
+        appResumed: _desktopAppResumed,
+        routeCurrent: ModalRoute.of(context)?.isCurrent == true,
+        canvasFocused: _physicalFocusNode.hasPrimaryFocus,
+        localUiActive: _showEdit || _showGestureHelp ||
+            keyboardVisibilityController.isVisible ||
+            gFFI.chatModel.chatWindowOverlayEntry != null,
+      ));
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _requestDesktopKeyboardCapture(bool enabled) {
+    if (_keyboardCaptureRequested == enabled) return;
+    _keyboardCaptureRequested = enabled;
+    final revision = ++_keyboardCaptureRevision;
+    inputModel.setDesktopKeyboardCaptureTracking(enabled);
+    unawaited(_desktopGestures.invokeMethod<bool>('set_keyboard_capture', enabled)
+        .then<void>((active) {
+      if (!mounted || _desktopDisposing || revision != _keyboardCaptureRevision) return;
+      inputModel.setDesktopKeyboardCaptureTracking(enabled && active == true);
+    }, onError: (Object error) {
+      if (!mounted || _desktopDisposing || revision != _keyboardCaptureRevision) return;
+      inputModel.setDesktopKeyboardCaptureTracking(false);
+      _keyboardCaptureRequested = false;
+      debugPrint('Unable to configure focused-window keyboard capture: $error');
+    }));
   }
 
   void _enableDesktopGestures(bool enabled) {
@@ -291,6 +404,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   Future<dynamic> _onDesktopGesture(MethodCall call) async {
+    if (call.method == 'keyboard_capture_state') {
+      if (mounted && !_desktopDisposing && call.arguments is bool) {
+        inputModel.setDesktopKeyboardCaptureTracking(
+            _keyboardCaptureRequested && call.arguments == true);
+      }
+      return;
+    }
     if (call.method == 'ctrl_state') {
       if (mounted && call.arguments is bool) {
         inputModel.nativeDesktopControl = call.arguments as bool;
@@ -347,6 +467,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       : (gFFI.ffiModel.touchMode ? _AndroidInputChoice.touch : _AndroidInputChoice.mouse);
 
   void _selectAndroidInput(_AndroidInputChoice choice) {
+    if (choice == _AndroidInputChoice.keyboardCapture) {
+      if (!_keyboardCaptureSupported || !_desktopInput) return;
+      setState(() => _keyboardCaptureOptIn = !_keyboardCaptureOptIn);
+      if (!_keyboardCaptureOptIn) _requestDesktopKeyboardCapture(false);
+      if (!_showEdit) _physicalFocusNode.requestFocus();
+      _queueKeyboardCaptureSync();
+      return;
+    }
     if (choice == _AndroidInputChoice.help) {
       setState(() => _showGestureHelp = true);
       return;
@@ -368,8 +496,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (desktop || touch) inputModel.setRelativeMouseMode(false);
     _pinchAnchor = null;
     _wheelZoom.reset();
-    _enableDesktopGestures(desktop);
+    _enableDesktopGestures(desktop && _desktopAppResumed &&
+        !gFFI.ffiModel.waitForFirstImage.value);
+    if (!desktop) _requestDesktopKeyboardCapture(false);
     if (!_showEdit) _physicalFocusNode.requestFocus();
+    _queueKeyboardCaptureSync();
   }
 
   Widget _androidInputMenu() {
@@ -388,6 +519,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         PopupMenuItem(value: _AndroidInputChoice.mouse,
             child: Text(translate('Screen mouse mode'))),
         const PopupMenuDivider(),
+        CheckedPopupMenuItem(
+          value: _AndroidInputChoice.keyboardCapture,
+          enabled: _keyboardCaptureSupported && _desktopInput,
+          checked: _keyboardCaptureOptIn,
+          child: Text(translate(_keyboardCaptureSupported
+              ? 'Capture system keyboard shortcuts'
+              : 'System keyboard capture unavailable')),
+        ),
         PopupMenuItem(value: _AndroidInputChoice.help,
             child: Text(translate('Gesture help'))),
       ],
@@ -482,6 +621,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     // update for Scaffold
     setState(() {});
+    if (visible) _requestDesktopKeyboardCapture(false);
+    _queueKeyboardCaptureSync();
   }
 
   void _handleIOSSoftKeyboardInput(String newValue) {
@@ -657,6 +798,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
+    _queueKeyboardCaptureSync();
 
     return WillPopScope(
       onWillPop: () async {

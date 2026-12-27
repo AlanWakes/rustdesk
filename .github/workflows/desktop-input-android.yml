@@ -16,7 +16,7 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
   VERSION: "1.5.5"
-  ALPHA: "7"
+  ALPHA: "8"
   ANDROID_VERSION_CODE_OFFSET: "70"
   ARM64_SPLIT_VERSION_CODE_OFFSET: "2000"
   NDK_VERSION: "r28c"
@@ -42,7 +42,7 @@ jobs:
           code=$((ANDROID_VERSION_CODE_OFFSET + GITHUB_RUN_NUMBER))
           # Flutter --split-per-abi adds 2000 to the ARM64 base build number.
           apk_code=$((code + ARM64_SPLIT_VERSION_CODE_OFFSET))
-          if (( apk_code <= 2079 || apk_code > 2100000000 )); then
+          if (( apk_code <= 2081 || apk_code > 2100000000 )); then
             echo "::error::Android versionCode must exceed the previous build and stay in the supported range"
             exit 1
           fi
@@ -242,7 +242,7 @@ jobs:
             ;;
           esac
 
-      - name: Run native touchpad contact, pinch and trace tests
+      - name: Run native touchpad contact, pinch, trace and keyboard capture tests
         shell: bash
         run: |
           TEST_OUT="$(mktemp -d)"
@@ -252,15 +252,18 @@ jobs:
             flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadTraceBuffer.java \
             flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadTraceBufferTest.java \
             flutter/android/app/src/main/java/com/carriez/flutter_hbb/TouchpadPinchSpan.java \
-            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadPinchSpanTest.java
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/TouchpadPinchSpanTest.java \
+            flutter/android/app/src/main/java/com/carriez/flutter_hbb/DesktopKeyboardCaptureGate.java \
+            flutter/android/app/src/test/java/com/carriez/flutter_hbb/DesktopKeyboardCaptureGateTest.java
           java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadContactRouterTest
           java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadTraceBufferTest
           java -cp "$TEST_OUT" com.carriez.flutter_hbb.TouchpadPinchSpanTest
+          java -cp "$TEST_OUT" com.carriez.flutter_hbb.DesktopKeyboardCaptureGateTest
           rm -rf "$TEST_OUT"
 
       - name: Run Android trackpad, cursor and diagnostics regression tests
         working-directory: flutter
-        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart test/touchpad_diagnostics_page_test.dart test/android_desktop_gestures_test.dart test/input_modifier_utils_test.dart test/wheel_notch_accumulator_test.dart test/wheel_page_scroll_test.dart test/to_release_keys_test.dart test/to_release_raw_keys_test.dart
+        run: flutter test test/android_trackpad_pan_test.dart test/android_desktop_input_cursor_test.dart test/touchpad_diagnostics_page_test.dart test/android_desktop_gestures_test.dart test/android_keyboard_capture_gate_test.dart test/input_modifier_utils_test.dart test/wheel_notch_accumulator_test.dart test/wheel_page_scroll_test.dart test/to_release_keys_test.dart test/to_release_raw_keys_test.dart
 
       - name: Build rustdesk
         shell: bash
@@ -324,6 +327,7 @@ jobs:
           BUILD_TOOLS="$(find "$SDK_ROOT/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
           test -x "$BUILD_TOOLS/aapt"
           "$BUILD_TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > intermediate-manifest.txt
+          grep -Fq 'android.permission.CAPTURE_KEYBOARD' intermediate-manifest.txt
           if grep -E 'BIND_ACCESSIBILITY_SERVICE|android.accessibilityservice.AccessibilityService|FOREGROUND_SERVICE_MEDIA_PROJECTION|FOREGROUND_SERVICE_MICROPHONE|FOREGROUND_SERVICE_SPECIAL_USE|RECORD_AUDIO|SYSTEM_ALERT_WINDOW|RECEIVE_BOOT_COMPLETED|REQUEST_IGNORE_BATTERY_OPTIMIZATIONS|BIND_NOTIFICATION_LISTENER_SERVICE|READ_SMS|RECEIVE_SMS|\.(InputService|MainService|BootReceiver|FloatingWindowService|PermissionRequestTransparentActivity)' intermediate-manifest.txt; then
             echo "::error::Controller-only APK contains a host component or host-only permission"
             exit 1
@@ -384,6 +388,7 @@ jobs:
             exit 1
           fi
           "$BUILD_TOOLS/aapt" dump xmltree "$APK" AndroidManifest.xml > intermediate-manifest.txt
+          grep -Fq 'android.permission.CAPTURE_KEYBOARD' intermediate-manifest.txt
           if grep -E 'BIND_ACCESSIBILITY_SERVICE|android.accessibilityservice.AccessibilityService|FOREGROUND_SERVICE_MEDIA_PROJECTION|FOREGROUND_SERVICE_MICROPHONE|FOREGROUND_SERVICE_SPECIAL_USE|RECORD_AUDIO|SYSTEM_ALERT_WINDOW|RECEIVE_BOOT_COMPLETED|REQUEST_IGNORE_BATTERY_OPTIMIZATIONS|BIND_NOTIFICATION_LISTENER_SERVICE|READ_SMS|RECEIVE_SMS|\.(InputService|MainService|BootReceiver|FloatingWindowService|PermissionRequestTransparentActivity)' intermediate-manifest.txt; then
             echo "::error::Controller-only APK contains a host component or host-only permission"
             exit 1
