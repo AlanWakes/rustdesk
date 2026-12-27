@@ -31,7 +31,9 @@ import '../widgets/custom_scale_widget.dart';
 
 final initText = '1' * 1024;
 
-enum _AndroidInputChoice { mouse, touch, desktop, help, keyboardCapture }
+enum _AndroidInputChoice {
+  mouse, touch, desktop, help, keyboardCapture, inputDiagnostics
+}
 
 const _desktopInputOption = 'android-desktop-input-mode';
 
@@ -106,7 +108,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final _blockableOverlayState = BlockableOverlayState();
 
   final keyboardVisibilityController = KeyboardVisibilityController();
-  late final StreamSubscription<bool> keyboardSubscription;
+  StreamSubscription<bool>? keyboardSubscription;
   final FocusNode _mobileFocusNode = FocusNode();
   final FocusNode _physicalFocusNode = FocusNode();
   var _showEdit = false; // use soft keyboard
@@ -127,8 +129,37 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   bool _captureSyncQueued = false;
   bool _desktopDisposing = false;
   bool _desktopAppResumed = true;
-  int _keyboardCaptureRevision = 0;
+  bool _inputMenuOpen = false;
+  bool _inputDiagnosticsOpen = false;
+  bool _focusRestorePending = true;
+  bool _lastRouteCurrent = false;
+  bool _lastReady = false;
+  bool _sessionStarted = false;
+  bool _nativeSessionBegun = false;
+  bool _nativeWindowFocused = false;
+  bool _firstImageCallbackSeen = false;
+  int _inputRevision = 0;
+  int _configurationRetries = 0;
+  int _layoutRetries = 0;
+  int _pinchAcceptedCount = 0;
+  String? _lastInputFingerprint;
+  String? _lastNativeState;
+  String? _lastConfig;
+  Timer? _nativeRetryTimer;
+  Timer? _layoutRetryTimer;
+  Timer? _focusRetryTimer;
+  int _focusRetries = 0;
   Worker? _desktopReadyWorker;
+  Worker? _desktopPeerWorker;
+  Worker? _desktopDialogWorker;
+
+  static int _desktopGenerationCounter = 0;
+  static int _activeDesktopGeneration = 0;
+  final int _desktopGeneration = ++_desktopGenerationCounter;
+  static final _inputTrace = DesktopInputTrace();
+  static Future<void> _androidCleanupTail = Future<void>.value();
+  Future<void>? _previousAndroidCleanup;
+  Completer<void>? _androidCleanupDone;
 
   Worker? _waylandKeyboardGateWorker;
   bool _waylandKeyboardGateInitialized = false;
@@ -139,60 +170,86 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   final TextEditingController _textController =
       TextEditingController(text: initText);
 
-  _RemotePageState(String id) {
-    initSharedStates(id);
-    gFFI.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
-    gFFI.dialogManager.loadMobileActionsOverlayVisible();
-  }
+  _RemotePageState(String id);
 
   @override
   void initState() {
     super.initState();
     if (isAndroid) {
+      // The mobile FFI/session ID is reused. Do not start another page while
+      // an earlier page is still closing or clearing that shared model.
+      final previous = _androidCleanupTail;
+      _previousAndroidCleanup = previous;
+      _androidCleanupDone = Completer<void>();
+      _androidCleanupTail = _androidCleanupDone!.future;
+      unawaited(previous.then<void>((_) {
+        if (!mounted || _desktopDisposing) {
+          _completeAndroidCleanup();
+          return;
+        }
+        _initializeRemoteSession();
+        if (mounted) setState(() {});
+      }));
+    } else {
+      _initializeRemoteSession();
+    }
+  }
+
+  void _initializeRemoteSession() {
+    _sessionStarted = true;
+    initSharedStates(widget.id);
+    gFFI.chatModel.voiceCallStatus.value = VoiceCallStatus.notStarted;
+    gFFI.dialogManager.loadMobileActionsOverlayVisible();
+    if (isAndroid) {
       _useDesktopInput = bind.mainGetLocalOption(key: _desktopInputOption) != 'N';
+      _activeDesktopGeneration = _desktopGeneration;
       _desktopGestures.setMethodCallHandler(_onDesktopGesture);
-      _enableDesktopGestures(false);
       _desktopAppResumed = WidgetsBinding.instance.lifecycleState == null ||
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
       _physicalFocusNode.addListener(_onDesktopKeyboardFocus);
-      gFFI.ffiModel.addListener(_queueKeyboardCaptureSync);
+      gFFI.ffiModel.addListener(_queueDesktopInputSync);
       _desktopReadyWorker = ever(gFFI.ffiModel.waitForFirstImage, (bool waiting) {
-        if (!mounted || _desktopDisposing) return;
+        if (!_ownsDesktopInput) return;
         if (waiting) {
-          _requestDesktopKeyboardCapture(false);
-          _enableDesktopGestures(false);
+          _firstImageCallbackSeen = false;
+          _lastReady = false;
+          _focusRestorePending = true;
+          _layoutRetries = 0;
+          _suspendDesktopInput();
           _pinchAnchor = null;
           _wheelZoom.reset();
+          inputModel.prepareAndroidDesktopInput();
+          inputModel.resetMouseButtonsForReconnect();
+          _inputTrace.record('page=$_desktopGeneration waiting for first frame');
         }
-        _queueKeyboardCaptureSync();
+        _queueDesktopInputSync();
       });
+      _desktopPeerWorker = ever(gFFI.ffiModel.pi.isSet, (bool ready) {
+        if (_ownsDesktopInput) _queueDesktopInputSync();
+      });
+      _desktopDialogWorker = ever(gFFI.dialogManager.hasOpenDialog, (bool open) {
+        if (!_ownsDesktopInput) return;
+        if (open) {
+          _suspendDesktopInput();
+        } else {
+          _focusRestorePending = true;
+        }
+        _queueDesktopInputSync();
+      });
+      inputModel.nativeDesktopControl = false;
+      inputModel.resetAndroidDesktopInputCounters();
       inputModel.prepareAndroidDesktopInput();
-      unawaited(_readKeyboardCaptureSupport());
+      _inputTrace.record('page=$_desktopGeneration begin');
+      unawaited(_beginNativeInputSession());
     }
-    gFFI.ffiModel.updateEventListener(sessionId, widget.id);
-    gFFI.start(
-      widget.id,
-      loginMethod: widget.loginMethod,
-      password: widget.password,
-      isSharedPassword: widget.isSharedPassword,
-      forceRelay: widget.forceRelay,
-    );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
-      gFFI.dialogManager
-          .showLoading(translate('Connecting...'), onCancel: closeConnection);
-    });
-    WakelockManager.enable(_uniqueKey);
-    _physicalFocusNode.requestFocus();
-    HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
-    gFFI.inputModel.listenToMouse(true);
-    gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
-    keyboardSubscription =
-        keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
-    gFFI.chatModel
-        .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
-    _blockableOverlayState.applyFfi(gFFI);
     gFFI.imageModel.addCallbackOnFirstImage((String peerId) {
+      if (!mounted || _desktopDisposing) return;
+      if (isAndroid) {
+        if (!_ownsDesktopInput) return;
+        _firstImageCallbackSeen = true;
+        _inputTrace.record('page=$_desktopGeneration first image canvas configured');
+        _queueDesktopInputSync();
+      }
       gFFI.recordingModel
           .updateStatus(bind.sessionGetIsRecording(sessionId: gFFI.sessionId));
       if (gFFI.recordingModel.start) {
@@ -200,11 +257,6 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       }
       _disableAndroidSoftKeyboard(
           isKeyboardVisible: keyboardVisibilityController.isVisible);
-      if (isAndroid && mounted && !_desktopDisposing) {
-        inputModel.prepareAndroidDesktopInput();
-        _enableDesktopGestures(_desktopInput && _desktopAppResumed);
-        _queueKeyboardCaptureSync();
-      }
       // Seed shortcut action callbacks once the session is ready, so that
       // global keyboard shortcuts work even if the user never opens the
       // toolbar menu. The returned list is intentionally discarded — the
@@ -219,6 +271,35 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         registerToolbarShortcuts(context, widget.id, gFFI);
       }
     });
+    gFFI.ffiModel.updateEventListener(sessionId, widget.id);
+    gFFI.start(
+      widget.id,
+      loginMethod: widget.loginMethod,
+      password: widget.password,
+      isSharedPassword: widget.isSharedPassword,
+      forceRelay: widget.forceRelay,
+    );
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _desktopDisposing) return;
+      SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
+      // A fast first image or a login dialog can already have arrived.
+      if (gFFI.ffiModel.waitForFirstImage.value &&
+          !gFFI.dialogManager.hasOpenDialog.value) {
+        gFFI.dialogManager
+            .showLoading(translate('Connecting...'), onCancel: closeConnection);
+      }
+      _queueDesktopInputSync();
+    });
+    WakelockManager.enable(_uniqueKey);
+    if (!isAndroid || !_desktopInput) _physicalFocusNode.requestFocus();
+    HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
+    gFFI.inputModel.listenToMouse(true);
+    gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
+    keyboardSubscription =
+        keyboardVisibilityController.onChange.listen(onSoftKeyboardChanged);
+    gFFI.chatModel
+        .changeCurrentKey(MessageKey(widget.id, ChatModel.clientModeID));
+    _blockableOverlayState.applyFfi(gFFI);
     WidgetsBinding.instance.addObserver(this);
 
     inputModel.keyboardInputAllowed = true;
@@ -236,160 +317,318 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
   }
 
+  void _completeAndroidCleanup() {
+    final done = _androidCleanupDone;
+    if (done != null && !done.isCompleted) done.complete();
+  }
+
   @override
-  Future<void> dispose() async {
+  void dispose() {
+    _desktopDisposing = true;
+    if (!_sessionStarted) {
+      _mobileFocusNode.dispose();
+      _physicalFocusNode.dispose();
+      _textController.dispose();
+      final previous = _previousAndroidCleanup;
+      if (previous != null) {
+        unawaited(previous.then<void>((_) => _completeAndroidCleanup()));
+      } else {
+        _completeAndroidCleanup();
+      }
+      super.dispose();
+      return;
+    }
     if (isAndroid) {
-      _desktopDisposing = true;
+      _nativeRetryTimer?.cancel();
+      _layoutRetryTimer?.cancel();
+      _focusRetryTimer?.cancel();
       _physicalFocusNode.removeListener(_onDesktopKeyboardFocus);
-      gFFI.ffiModel.removeListener(_queueKeyboardCaptureSync);
+      gFFI.ffiModel.removeListener(_queueDesktopInputSync);
       _desktopReadyWorker?.dispose();
-      _requestDesktopKeyboardCapture(false);
-      inputModel.setDesktopKeyboardCaptureTracking(false);
-      _desktopGestures.setMethodCallHandler(null);
-      inputModel.nativeDesktopControl = false;
-      _enableDesktopGestures(false);
+      _desktopPeerWorker?.dispose();
+      _desktopDialogWorker?.dispose();
+      if (_activeDesktopGeneration == _desktopGeneration) {
+        inputModel.setDesktopKeyboardCaptureTracking(false);
+        inputModel.nativeDesktopControl = false;
+        unawaited(_desktopGestures.invokeMethod<bool>('end_input_session', {
+          'generation': _desktopGeneration,
+        }).then<void>((_) {}, onError: (Object _) {}));
+        _desktopGestures.setMethodCallHandler(null);
+        _activeDesktopGeneration = 0;
+      }
+      _inputTrace.record('page=$_desktopGeneration end '
+          'flutter=${inputModel.androidDesktopInputCounters} '
+          'acceptedPinches=$_pinchAcceptedCount');
     }
     _pinchAnchor = null;
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
-    // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
-    // after several awaits (canvas save, image update, the `enable_soft_keyboard`
-    // platform call), so if the app is backgrounded while this page is disposing,
-    // dispose can be suspended before reaching it and the connection is never torn
-    // down. The reconnect then re-attaches to the leaked session and is stuck on
-    // "Connecting...". Dispatching it here makes teardown happen synchronously on
-    // pop; the `sessionClose` in `gFFI.close()` becomes a no-op once removed.
-    unawaited(bind.sessionClose(sessionId: sessionId));
-    // https://github.com/flutter/flutter/issues/64935
-    super.dispose();
+    _timer?.cancel();
+    _iosKeyboardWorkaroundTimer?.cancel();
+    _waylandKeyboardGateWorker?.dispose();
+    // Close the transport once, up-front. The old gFFI.close() invoked the
+    // same mobile session ID again after awaits, risking a new connection.
+    final transportClose = bind.sessionClose(sessionId: sessionId);
     gFFI.dialogManager.hideMobileActionsOverlay(store: false);
     gFFI.inputModel.listenToMouse(false);
     gFFI.imageModel.disposeImage();
     gFFI.cursorModel.disposeImages();
-    await gFFI.invokeMethod("enable_soft_keyboard", true);
     _mobileFocusNode.dispose();
     _physicalFocusNode.dispose();
+    _textController.dispose();
     clearWaylandKeyboardPromptSuppressedForConnection(sessionId.toString());
-    _waylandKeyboardGateWorker?.dispose();
     inputModel.keyboardInputAllowed = true;
-    await gFFI.close();
-    _timer?.cancel();
-    _iosKeyboardWorkaroundTimer?.cancel();
-    gFFI.dialogManager.dismissAll();
-    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
-        overlays: SystemUiOverlay.values);
-    WakelockManager.disable(_uniqueKey);
-    await keyboardSubscription.cancel();
-    removeSharedStates(widget.id);
-    // `on_voice_call_closed` should be called when the connection is ended.
-    // The inner logic of `on_voice_call_closed` will check if the voice call is active.
-    // Only one client is considered here for now.
-    gFFI.chatModel.onVoiceCallClosed("End connection");
+    super.dispose();
+    unawaited(_finishRemoteCleanup(transportClose));
+  }
+
+  Future<void> _finishRemoteCleanup(Future<void> transportClose) async {
+    try {
+      try {
+        await transportClose;
+      } catch (error) {
+        debugPrint('Remote transport close failed: $error');
+      }
+      await gFFI.invokeMethod("enable_soft_keyboard", true);
+      await gFFI.close(closeSession: false);
+    } catch (error) {
+      debugPrint('Remote model cleanup failed: $error');
+    } finally {
+      try {
+        gFFI.dialogManager.dismissAll();
+        await SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
+            overlays: SystemUiOverlay.values);
+        WakelockManager.disable(_uniqueKey);
+        await keyboardSubscription?.cancel();
+        removeSharedStates(widget.id);
+        gFFI.chatModel.onVoiceCallClosed("End connection");
+      } finally {
+        _completeAndroidCleanup();
+      }
+    }
+  }
+
+  bool get _ownsDesktopInput => isAndroid && mounted && _sessionStarted &&
+      !_desktopDisposing && _activeDesktopGeneration == _desktopGeneration;
+
+  bool get _localDesktopUiActive => _inputMenuOpen || _inputDiagnosticsOpen ||
+      gFFI.dialogManager.hasOpenDialog.value || _showEdit || _showGestureHelp ||
+      keyboardVisibilityController.isVisible ||
+      gFFI.chatModel.chatWindowOverlayEntry != null;
+
+  RenderBox? get _desktopCanvasBox {
+    final box = _desktopCanvasKey.currentContext?.findRenderObject();
+    if (box is! RenderBox || !box.attached || !box.hasSize ||
+        box.size.isEmpty || !box.size.isFinite) return null;
+    return box;
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!_sessionStarted || _desktopDisposing) return;
     if (isAndroid) _desktopAppResumed = state == AppLifecycleState.resumed;
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
-      if (isAndroid) {
-        _enableDesktopGestures(_desktopInput &&
-            !gFFI.ffiModel.waitForFirstImage.value);
-        _queueKeyboardCaptureSync();
+      if (_ownsDesktopInput) {
+        _focusRestorePending = true;
+        _focusRetries = 0;
+        _configurationRetries = 0;
+        _queueDesktopInputSync();
       }
-    } else if (isAndroid) {
-      _requestDesktopKeyboardCapture(false);
+    } else if (_ownsDesktopInput) {
+      _suspendDesktopInput();
       _pinchAnchor = null;
       inputModel.nativeDesktopControl = false;
-      _enableDesktopGestures(false);
     }
   }
 
-  Future<void> _readKeyboardCaptureSupport() async {
+  Future<void> _beginNativeInputSession() async {
     try {
-      final supported = await _desktopGestures.invokeMethod<bool>(
-          'keyboard_capture_supported');
-      if (mounted && !_desktopDisposing) {
-        setState(() => _keyboardCaptureSupported = supported == true);
+      final state = await _desktopGestures.invokeMapMethod<String, dynamic>(
+          'begin_input_session', {'generation': _desktopGeneration});
+      if (!_ownsDesktopInput) return;
+      if (state == null || state['accepted'] != true ||
+          state['generation'] != _desktopGeneration) {
+        throw StateError('native input session rejected');
       }
-    } on PlatformException {
-      // Gracefully leave system shortcuts local.
-    } on MissingPluginException {
-      // No capture API on this build.
+      _nativeSessionBegun = true;
+      _configurationRetries = 0;
+      _acceptNativeInputState(state);
+      _queueDesktopInputSync();
+    } catch (_) {
+      if (!_ownsDesktopInput) return;
+      _inputTrace.record('page=$_desktopGeneration begin failed');
+      if (_configurationRetries++ < 2) {
+        _nativeRetryTimer?.cancel();
+        _nativeRetryTimer = Timer(const Duration(milliseconds: 150), () {
+          if (_ownsDesktopInput) unawaited(_beginNativeInputSession());
+        });
+      }
     }
   }
 
   void _onDesktopKeyboardFocus() {
+    if (!_ownsDesktopInput) return;
     if (!_physicalFocusNode.hasPrimaryFocus) {
-      _requestDesktopKeyboardCapture(false);
-    } else {
-      _queueKeyboardCaptureSync();
+      // Gesture availability does not require Flutter keyboard focus.
+      _sendDesktopInputConfig(_lastReady && _desktopAppResumed &&
+          _desktopInput && !_localDesktopUiActive && _lastRouteCurrent,
+          false, false);
     }
+    _queueDesktopInputSync();
   }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
-    // Register a dependency so a local route/dialog cannot keep capture active.
-    ModalRoute.of(context);
-    _queueKeyboardCaptureSync();
+    if (isAndroid) ModalRoute.of(context);
+    _queueDesktopInputSync();
   }
 
-  void _queueKeyboardCaptureSync() {
-    if (!isAndroid || !mounted || _desktopDisposing || _captureSyncQueued) return;
+  void _queueDesktopInputSync() {
+    if (!_ownsDesktopInput || _captureSyncQueued) return;
     _captureSyncQueued = true;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _captureSyncQueued = false;
-      if (!mounted || _desktopDisposing) return;
+      if (!_ownsDesktopInput) return;
       final ffi = gFFI.ffiModel;
-      _requestDesktopKeyboardCapture(shouldCaptureDesktopKeyboard(
-        supported: _keyboardCaptureSupported,
-        optedIn: _keyboardCaptureOptIn,
+      final routeCurrent = ModalRoute.of(context)?.isCurrent == true;
+      if (routeCurrent && !_lastRouteCurrent) _focusRestorePending = true;
+      _lastRouteCurrent = routeCurrent;
+      final decision = DesktopInputReadiness(
+        peerKnown: ffi.pi.isSet.value && ffi.pi.displays.isNotEmpty,
+        firstFrame: !ffi.waitForFirstImage.value,
+        canvasReady: _desktopCanvasBox != null,
+        foreground: _desktopAppResumed,
         desktopMode: _desktopInput,
-        sessionReady: ffi.pi.isSet.value && !ffi.waitForFirstImage.value,
+        routeCurrent: routeCurrent,
+        localUiActive: _localDesktopUiActive,
         canControl: ffi.keyboard && !ffi.viewOnly && !inputModel.isViewCamera,
-        appResumed: _desktopAppResumed,
-        routeCurrent: ModalRoute.of(context)?.isCurrent == true,
         canvasFocused: _physicalFocusNode.hasPrimaryFocus,
-        localUiActive: _showEdit || _showGestureHelp ||
-            keyboardVisibilityController.isVisible ||
-            gFFI.chatModel.chatWindowOverlayEntry != null,
-      ));
+        captureSupported: _keyboardCaptureSupported,
+        captureOptedIn: _keyboardCaptureOptIn,
+      );
+      if (_lastInputFingerprint != decision.fingerprint) {
+        _lastInputFingerprint = decision.fingerprint;
+        _inputTrace.record('page=$_desktopGeneration ${decision.diagnostic} '
+            'firstCallback=$_firstImageCallbackSeen');
+      }
+      if (decision.sessionReady && !_lastReady) {
+        inputModel.prepareAndroidDesktopInput();
+        _focusRestorePending = true;
+        _layoutRetries = 0;
+      }
+      _lastReady = decision.sessionReady;
+      if (decision.mayRestoreFocus && _focusRestorePending) {
+        if (!_physicalFocusNode.hasPrimaryFocus &&
+            _physicalFocusNode.context != null &&
+            _physicalFocusNode.canRequestFocus) {
+          _physicalFocusNode.requestFocus();
+          // Focus change listener will re-evaluate after focus actually lands.
+        }
+        if (_physicalFocusNode.hasPrimaryFocus) {
+          _focusRestorePending = false;
+          _focusRetries = 0;
+        } else if (_focusRetries++ < 4) {
+          _focusRetryTimer?.cancel();
+          _focusRetryTimer = Timer(const Duration(milliseconds: 100),
+              _queueDesktopInputSync);
+        }
+      }
+      _sendDesktopInputConfig(decision.gestures, decision.capture,
+          decision.mayRestoreFocus && decision.canvasFocused);
+      // A frame notification can precede insertion/layout of the actual canvas.
+      // A bounded retry is supplemental to the reactive state and focus events.
+      if (decision.peerKnown && decision.firstFrame && !decision.canvasReady &&
+          _layoutRetries++ < 5) {
+        _layoutRetryTimer?.cancel();
+        _layoutRetryTimer = Timer(const Duration(milliseconds: 100),
+            _queueDesktopInputSync);
+      }
     });
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  void _requestDesktopKeyboardCapture(bool enabled) {
-    if (_keyboardCaptureRequested == enabled) return;
-    _keyboardCaptureRequested = enabled;
-    final revision = ++_keyboardCaptureRevision;
-    inputModel.setDesktopKeyboardCaptureTracking(enabled);
-    unawaited(_desktopGestures.invokeMethod<bool>('set_keyboard_capture', enabled)
-        .then<void>((active) {
-      if (!mounted || _desktopDisposing || revision != _keyboardCaptureRevision) return;
-      inputModel.setDesktopKeyboardCaptureTracking(enabled && active == true);
-    }, onError: (Object error) {
-      if (!mounted || _desktopDisposing || revision != _keyboardCaptureRevision) return;
-      inputModel.setDesktopKeyboardCaptureTracking(false);
-      _keyboardCaptureRequested = false;
-      debugPrint('Unable to configure focused-window keyboard capture: $error');
-    }));
+  void _suspendDesktopInput() {
+    _pinchAnchor = null;
+    _wheelZoom.reset();
+    _sendDesktopInputConfig(false, false, false);
   }
 
-  void _enableDesktopGestures(bool enabled) {
-    unawaited(_desktopGestures.invokeMethod<void>('set_active', enabled)
-        .catchError((Object error) {
-      debugPrint('Unable to configure Android desktop gestures: $error');
-    }));
+  void _sendDesktopInputConfig(bool gestures, bool capture, bool focus) {
+    if (!_ownsDesktopInput) return;
+    if (!capture) {
+      _keyboardCaptureRequested = false;
+      inputModel.setDesktopKeyboardCaptureTracking(false);
+    }
+    if (!_nativeSessionBegun) return;
+    final signature = '$gestures/$capture/$focus';
+    if (_lastConfig == signature) return;
+    _lastConfig = signature;
+    _keyboardCaptureRequested = capture;
+    final revision = ++_inputRevision;
+    // Track the held HID identities before the native capture window opens.
+    if (capture) inputModel.setDesktopKeyboardCaptureTracking(true);
+    unawaited(_desktopGestures.invokeMapMethod<String, dynamic>(
+        'configure_input_session', {
+      'generation': _desktopGeneration, 'revision': revision,
+      'gestures': gestures, 'capture': capture, 'focus': focus,
+    }).then<void>((state) {
+      if (!_ownsDesktopInput || revision != _inputRevision) return;
+      if (state == null || state['accepted'] != true) {
+        _configurationFailed(revision);
+        return;
+      }
+      _configurationRetries = 0;
+      _acceptNativeInputState(state);
+    }, onError: (Object _) => _configurationFailed(revision)));
+  }
+
+  void _configurationFailed(int revision) {
+    if (!_ownsDesktopInput || revision != _inputRevision) return;
+    _lastConfig = null;
+    _keyboardCaptureRequested = false;
+    inputModel.setDesktopKeyboardCaptureTracking(false);
+    _inputTrace.record('page=$_desktopGeneration config revision=$revision failed');
+    if (_configurationRetries++ < 2) {
+      _nativeRetryTimer?.cancel();
+      _nativeRetryTimer = Timer(const Duration(milliseconds: 150),
+          _queueDesktopInputSync);
+    }
+  }
+
+  void _acceptNativeInputState(Map<dynamic, dynamic> state) {
+    if (!_ownsDesktopInput || state['generation'] != _desktopGeneration ||
+        state['accepted'] != true) return;
+    final revision = state['revision'];
+    if (revision is! int || revision < _inputRevision) return;
+    final supported = state['capture_supported'] == true;
+    if (_keyboardCaptureSupported != supported) {
+      setState(() => _keyboardCaptureSupported = supported);
+    }
+    final windowFocused = state['window_focus'] == true;
+    if (windowFocused && !_nativeWindowFocused) {
+      _focusRestorePending = true;
+      _focusRetries = 0;
+      _queueDesktopInputSync();
+    }
+    _nativeWindowFocused = windowFocused;
+    inputModel.setDesktopKeyboardCaptureTracking(
+        _keyboardCaptureRequested && state['capture_active'] == true);
+    inputModel.nativeDesktopControl = state['ctrl'] == true;
+    final message = 'page=$_desktopGeneration native $state';
+    if (_lastNativeState != message) {
+      _lastNativeState = message;
+      _inputTrace.record(message);
+    }
   }
 
   Offset? _canvasPoint(Offset global) {
-    if (!mounted || ModalRoute.of(context)?.isCurrent == false ||
-        _showGestureHelp || _showEdit ||
-        !gFFI.ffiModel.pi.isSet.value ||
+    if (!_ownsDesktopInput || ModalRoute.of(context)?.isCurrent != true ||
+        _localDesktopUiActive || !gFFI.ffiModel.pi.isSet.value ||
         gFFI.ffiModel.waitForFirstImage.value) return null;
-    final box = _desktopCanvasKey.currentContext?.findRenderObject();
-    if (box is! RenderBox || !box.attached || !box.hasSize) return null;
+    final box = _desktopCanvasBox;
+    if (box == null) return null;
     final local = box.globalToLocal(global);
     if (!(Offset.zero & box.size).contains(local) ||
         gFFI.cursorModel.shouldBlock(local.dx, local.dy)) return null;
@@ -397,24 +636,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void _restoreDesktopPointerFocus(Offset global) {
-    if (isAndroid && !_physicalFocusNode.hasPrimaryFocus &&
+    if (_ownsDesktopInput && !_physicalFocusNode.hasPrimaryFocus &&
         _canvasPoint(global) != null) {
-      _physicalFocusNode.requestFocus();
+      _focusRestorePending = true;
+      _focusRetries = 0;
+      _queueDesktopInputSync();
     }
   }
 
   Future<dynamic> _onDesktopGesture(MethodCall call) async {
-    if (call.method == 'keyboard_capture_state') {
-      if (mounted && !_desktopDisposing && call.arguments is bool) {
-        inputModel.setDesktopKeyboardCaptureTracking(
-            _keyboardCaptureRequested && call.arguments == true);
-      }
+    if (!_ownsDesktopInput) return;
+    final args = call.arguments;
+    if (args is! Map || args['generation'] != _desktopGeneration) return;
+    if (call.method == 'input_state') {
+      _acceptNativeInputState(args);
       return;
     }
     if (call.method == 'ctrl_state') {
-      if (mounted && call.arguments is bool) {
-        inputModel.nativeDesktopControl = call.arguments as bool;
-      }
+      inputModel.nativeDesktopControl = args['pressed'] == true;
       return;
     }
     if (call.method == 'pinch_end') {
@@ -422,9 +661,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       _wheelZoom.reset();
       return;
     }
-    if (!mounted || !_desktopInput) return;
-    final args = call.arguments;
-    if (args is! Map) return;
+    if (!_desktopInput) return;
     final control = args['ctrl'] == true || inputModel.desktopControlPressed;
     if (call.method == 'pinch_begin') {
       _pinchAnchor = null;
@@ -435,6 +672,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       final pixelRatio = MediaQuery.of(context).devicePixelRatio;
       final global = Offset(x.toDouble() / pixelRatio, y.toDouble() / pixelRatio);
       _pinchAnchor = _canvasPoint(global);
+      if (_pinchAnchor != null) _pinchAcceptedCount++;
       _remotePinch = control;
       if (_pinchAnchor != null && control) _restoreDesktopPointerFocus(global);
       return;
@@ -443,8 +681,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     final anchor = _pinchAnchor;
     final ratio = args['ratio'];
     if (anchor == null || ratio is! num || !ratio.isFinite || ratio <= 0) return;
-    if (ModalRoute.of(context)?.isCurrent == false || _showGestureHelp ||
-        _showEdit || gFFI.cursorModel.shouldBlock(anchor.dx, anchor.dy)) {
+    if (ModalRoute.of(context)?.isCurrent != true || _localDesktopUiActive ||
+        gFFI.cursorModel.shouldBlock(anchor.dx, anchor.dy)) {
       _pinchAnchor = null;
       return;
     }
@@ -466,17 +704,69 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       ? _AndroidInputChoice.desktop
       : (gFFI.ffiModel.touchMode ? _AndroidInputChoice.touch : _AndroidInputChoice.mouse);
 
+  void _inputMenuClosed() {
+    _inputMenuOpen = false;
+    _focusRestorePending = true;
+    _focusRetries = 0;
+    _queueDesktopInputSync();
+  }
+
+  Future<void> _showInputDiagnostics() async {
+    if (!_ownsDesktopInput) return;
+    _inputDiagnosticsOpen = true;
+    _suspendDesktopInput();
+    String snapshot = 'unavailable';
+    try {
+      final state = await _desktopGestures.invokeMapMethod<String, dynamic>(
+          'input_snapshot', {'generation': _desktopGeneration});
+      if (state != null && state['generation'] == _desktopGeneration) {
+        snapshot = state.toString();
+      }
+    } catch (_) {}
+    if (!_ownsDesktopInput) return;
+    final report = 'Alpha 9 input state diagnostics (no typed text)\n'
+        'Native snapshot: $snapshot\n'
+        'Flutter counters: ${inputModel.androidDesktopInputCounters} '
+        'acceptedPinches=$_pinchAcceptedCount\n\n${_inputTrace.report}';
+    await showDialog<void>(context: context, builder: (dialogContext) => AlertDialog(
+      title: Text(translate('Input state diagnostics')),
+      content: SizedBox(width: 520, child: SingleChildScrollView(
+        child: SelectableText(report, style: const TextStyle(fontSize: 12)),
+      )),
+      actions: [
+        TextButton(onPressed: () {
+          Clipboard.setData(ClipboardData(text: report));
+          Navigator.of(dialogContext).pop();
+        }, child: Text(translate('Copy'))),
+        TextButton(onPressed: () => Navigator.of(dialogContext).pop(),
+            child: Text(translate('Close'))),
+      ],
+    ));
+    if (_ownsDesktopInput) {
+      _inputDiagnosticsOpen = false;
+      _focusRestorePending = true;
+      _focusRetries = 0;
+      _queueDesktopInputSync();
+    }
+  }
+
   void _selectAndroidInput(_AndroidInputChoice choice) {
+    _inputMenuClosed();
+    if (choice == _AndroidInputChoice.inputDiagnostics) {
+      unawaited(_showInputDiagnostics());
+      return;
+    }
     if (choice == _AndroidInputChoice.keyboardCapture) {
       if (!_keyboardCaptureSupported || !_desktopInput) return;
       setState(() => _keyboardCaptureOptIn = !_keyboardCaptureOptIn);
-      if (!_keyboardCaptureOptIn) _requestDesktopKeyboardCapture(false);
-      if (!_showEdit) _physicalFocusNode.requestFocus();
-      _queueKeyboardCaptureSync();
+      if (!_keyboardCaptureOptIn) _suspendDesktopInput();
+      _focusRestorePending = true;
+      _queueDesktopInputSync();
       return;
     }
     if (choice == _AndroidInputChoice.help) {
       setState(() => _showGestureHelp = true);
+      _suspendDesktopInput();
       return;
     }
     final desktop = choice == _AndroidInputChoice.desktop;
@@ -496,11 +786,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     if (desktop || touch) inputModel.setRelativeMouseMode(false);
     _pinchAnchor = null;
     _wheelZoom.reset();
-    _enableDesktopGestures(desktop && _desktopAppResumed &&
-        !gFFI.ffiModel.waitForFirstImage.value);
-    if (!desktop) _requestDesktopKeyboardCapture(false);
-    if (!_showEdit) _physicalFocusNode.requestFocus();
-    _queueKeyboardCaptureSync();
+    if (!desktop) _suspendDesktopInput();
+    if (!desktop && !_showEdit) _physicalFocusNode.requestFocus();
+    _focusRestorePending = true;
+    _queueDesktopInputSync();
   }
 
   Widget _androidInputMenu() {
@@ -510,6 +799,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           (gFFI.ffiModel.touchMode ? Icons.touch_app : Icons.mouse),
           color: Colors.white),
       initialValue: _androidInputChoice,
+      onOpened: () {
+        _inputMenuOpen = true;
+        _suspendDesktopInput();
+      },
+      onCanceled: _inputMenuClosed,
       onSelected: _selectAndroidInput,
       itemBuilder: (context) => [
         PopupMenuItem(value: _AndroidInputChoice.desktop,
@@ -529,6 +823,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         ),
         PopupMenuItem(value: _AndroidInputChoice.help,
             child: Text(translate('Gesture help'))),
+        PopupMenuItem(value: _AndroidInputChoice.inputDiagnostics,
+            child: Text(translate('Input state diagnostics'))),
       ],
     );
   }
@@ -587,6 +883,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       );
 
   void onSoftKeyboardChanged(bool visible) {
+    if (!mounted || _desktopDisposing) return;
     if (!visible) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
       // [pi.version.isNotEmpty] -> check ready or not, avoid login without soft-keyboard
@@ -621,8 +918,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     }
     // update for Scaffold
     setState(() {});
-    if (visible) _requestDesktopKeyboardCapture(false);
-    _queueKeyboardCaptureSync();
+    if (visible) {
+      _suspendDesktopInput();
+    } else {
+      _focusRestorePending = true;
+    }
+    _queueDesktopInputSync();
   }
 
   void _handleIOSSoftKeyboardInput(String newValue) {
@@ -795,10 +1096,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    if (!_sessionStarted) {
+      return const Scaffold(body: Center(child: CircularProgressIndicator()));
+    }
     final keyboardIsVisible =
         keyboardVisibilityController.isVisible && _showEdit;
     final showActionButton = !_showBar || keyboardIsVisible || _showGestureHelp;
-    _queueKeyboardCaptureSync();
+    _queueDesktopInputSync();
 
     return WillPopScope(
       onWillPop: () async {
@@ -900,6 +1204,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   Widget getRawPointerAndKeyBody(Widget child) {
     final ffiModel = Provider.of<FfiModel>(context);
+    _queueDesktopInputSync();
     return RawPointerMouseRegion(
       cursor: mobileControlCursor(
            android: isAndroid,
@@ -912,6 +1217,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         }
       },
       onPanZoomStart: (evt) => _restoreDesktopPointerFocus(evt.position),
+      onPointerSignal: (evt) => _restoreDesktopPointerFocus(evt.position),
       // Disable RawKeyFocusScope before the connecting is established.
       // The "Delete" key on the soft keyboard may be grabbed when inputting the password dialog.
       child: gFFI.ffiModel.pi.isSet.isTrue

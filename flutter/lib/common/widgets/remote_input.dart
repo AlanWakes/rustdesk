@@ -615,6 +615,7 @@ class RawPointerMouseRegion extends StatelessWidget {
   final PointerDownEventListener? onPointerDown;
   final PointerUpEventListener? onPointerUp;
   final ValueChanged<PointerPanZoomStartEvent>? onPanZoomStart;
+  final ValueChanged<PointerSignalEvent>? onPointerSignal;
 
   RawPointerMouseRegion({
     this.onEnter,
@@ -623,6 +624,7 @@ class RawPointerMouseRegion extends StatelessWidget {
     this.onPointerDown,
     this.onPointerUp,
     this.onPanZoomStart,
+    this.onPointerSignal,
     required this.inputModel,
     required this.child,
   });
@@ -641,7 +643,10 @@ class RawPointerMouseRegion extends StatelessWidget {
       },
       onPointerCancel: isAndroid ? inputModel.onPointCancelImage : null,
       onPointerMove: inputModel.onPointMoveImage,
-      onPointerSignal: inputModel.onPointerSignalImage,
+      onPointerSignal: (evt) {
+        onPointerSignal?.call(evt);
+        inputModel.onPointerSignalImage(evt);
+      },
       onPointerPanZoomStart: (evt) {
         onPanZoomStart?.call(evt);
         inputModel.onPointerPanZoomStart(evt);

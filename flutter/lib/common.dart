@@ -786,6 +786,12 @@ class OverlayKeyState {
 
 class OverlayDialogManager {
   final Map<String, Dialog> _dialogs = {};
+  // These entries live in an Overlay, not necessarily a distinct ModalRoute.
+  final RxBool hasOpenDialog = false.obs;
+
+  void _publishDialogState() {
+    hasOpenDialog.value = _dialogs.isNotEmpty;
+  }
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
 
@@ -816,11 +822,13 @@ class OverlayDialogManager {
       BackButtonInterceptor.removeByName(key);
     });
     _dialogs.clear();
+    _publishDialogState();
   }
 
   void dismissByTag(String tag) {
     _dialogs[tag]?.complete(null);
     _dialogs.remove(tag);
+    _publishDialogState();
     BackButtonInterceptor.removeByName(tag);
   }
 
@@ -848,15 +856,22 @@ class OverlayDialogManager {
 
     final dialog = Dialog<T>();
     _dialogs[dialogTag] = dialog;
+    _publishDialogState();
 
     close([res]) {
-      _dialogs.remove(dialogTag);
+      // A stale close callback must not remove a newer dialog using this tag.
+      if (identical(_dialogs[dialogTag], dialog)) {
+        _dialogs.remove(dialogTag);
+        _publishDialogState();
+      }
       try {
         dialog.complete(res);
       } catch (e) {
         debugPrint("Dialog complete catch error: $e");
       }
-      BackButtonInterceptor.removeByName(dialogTag);
+      if (!_dialogs.containsKey(dialogTag)) {
+        BackButtonInterceptor.removeByName(dialogTag);
+      }
     }
 
     dialog.entry = OverlayEntry(builder: (context) {

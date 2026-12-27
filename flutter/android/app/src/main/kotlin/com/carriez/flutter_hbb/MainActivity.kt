@@ -98,6 +98,14 @@ class MainActivity : FlutterActivity() {
     private var desktopGesturesChannel: MethodChannel? = null
     private val keyboardCaptureGate = DesktopKeyboardCaptureGate()
     private var keyboardCaptureActive = false
+    private val desktopInputSession = DesktopInputSessionState()
+    private var desktopResumed = false
+    private var lastDesktopInputState: Map<String, Any>? = null
+    // Aggregate event counts only. No key names, text, scan codes or coordinates.
+    private var desktopScrollCount = 0L
+    private var desktopPinchCount = 0L
+    private var desktopMetaCount = 0L
+    private var desktopAltCount = 0L
 
     // A public Android 36.1 API, resolved by name to retain the current 36.0
     // compile SDK and older-device compatibility. No hidden Samsung API.
@@ -128,7 +136,6 @@ class MainActivity : FlutterActivity() {
             method.invoke(attributes, wanted)
             window.attributes = attributes
             keyboardCaptureActive = wanted
-            desktopGesturesChannel?.invokeMethod("keyboard_capture_state", wanted)
         } catch (error: Exception) {
             // Never log key events or typed content.
             Log.w(logTag, "Focused-window keyboard capture unavailable", error)
@@ -139,27 +146,98 @@ class MainActivity : FlutterActivity() {
         return keyboardCaptureActive
     }
 
+    private fun desktopInputSnapshot(accepted: Boolean = true): Map<String, Any> = mapOf(
+        "accepted" to accepted,
+        "generation" to desktopInputSession.generation(),
+        "revision" to desktopInputSession.revision(),
+        "open" to desktopInputSession.isOpen(),
+        "resumed" to desktopResumed,
+        "window_focus" to hasWindowFocus(),
+        "view_focus" to (findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)?.hasFocus() == true),
+        "gestures_requested" to desktopInputSession.gesturesRequested(),
+        "gestures_active" to (touchpadPinches?.enabled == true),
+        "capture_supported" to (keyboardCaptureMethod != null),
+        "capture_requested" to desktopInputSession.captureRequested(),
+        "capture_active" to keyboardCaptureActive,
+        "ctrl" to lastNativeCtrl,
+        "scroll_count" to desktopScrollCount,
+        "pinch_count" to desktopPinchCount,
+        "meta_count" to desktopMetaCount,
+        "alt_count" to desktopAltCount
+    )
+
+    private fun applyDesktopInputState(): Map<String, Any> {
+        val foreground = desktopResumed && hasWindowFocus()
+        val gestures = foreground && desktopInputSession.gesturesRequested()
+        touchpadPinches?.let {
+            if (it.enabled != gestures) it.setActive(gestures)
+        }
+        if (foreground && desktopInputSession.focusRequested() && currentFocus == null) {
+            // Flutter confirms its remote canvas owns focus before asking the
+            // native view to recover. Never override another native view.
+            findViewById<FlutterView>(FlutterActivity.FLUTTER_VIEW_ID)?.requestFocus()
+        }
+        keyboardCaptureGate.setResumed(desktopResumed)
+        keyboardCaptureGate.setFocused(hasWindowFocus())
+        keyboardCaptureGate.setRequested(desktopInputSession.captureRequested())
+        updateKeyboardCapture()
+        val state = desktopInputSnapshot()
+        if (state != lastDesktopInputState) {
+            lastDesktopInputState = state
+            if (desktopInputSession.isOpen()) {
+                desktopGesturesChannel?.invokeMethod("input_state", state)
+            }
+        }
+        return state
+    }
+
+    private fun resetNativeDesktopInput() {
+        touchpadPinches?.resetForSession()
+        touchpadDragOrigins.values.forEach { it.recycle() }
+        touchpadDragOrigins.clear()
+        touchpadContacts.clear()
+        nativeCtrlKeys = 0
+        lastNativeCtrl = false
+        desktopScrollCount = 0
+        desktopPinchCount = 0
+        desktopMetaCount = 0
+        desktopAltCount = 0
+        lastDesktopInputState = null
+    }
+
     override fun onResume() {
         super.onResume()
-        keyboardCaptureGate.setResumed(true)
-        keyboardCaptureGate.setFocused(hasWindowFocus())
-        updateKeyboardCapture()
+        desktopResumed = true
+        applyDesktopInputState()
     }
 
     override fun onPause() {
-        keyboardCaptureGate.setResumed(false)
-        updateKeyboardCapture()
+        desktopResumed = false
+        nativeCtrlKeys = 0
+        publishNativeCtrl(false)
+        applyDesktopInputState()
         super.onPause()
     }
 
     private fun publishNativeCtrl(pressed: Boolean) {
         if (lastNativeCtrl != pressed) {
             lastNativeCtrl = pressed
-            desktopGesturesChannel?.invokeMethod("ctrl_state", pressed)
+            if (desktopInputSession.isOpen()) {
+                desktopGesturesChannel?.invokeMethod("ctrl_state", mapOf(
+                    "generation" to desktopInputSession.generation(), "pressed" to pressed))
+            }
         }
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        // Aggregate only the two categories relevant to system capture.
+        if (desktopInputSession.isOpen() && hasWindowFocus() &&
+            event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_META_LEFT, KeyEvent.KEYCODE_META_RIGHT -> desktopMetaCount++
+                KeyEvent.KEYCODE_ALT_LEFT, KeyEvent.KEYCODE_ALT_RIGHT -> desktopAltCount++
+            }
+        }
         // Only retain the two modifier bits, never characters or other keys.
         val bit = when (event.keyCode) {
             KeyEvent.KEYCODE_CTRL_LEFT -> 1
@@ -180,6 +258,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun dispatchGenericMotionEvent(event: MotionEvent): Boolean {
+        if (desktopInputSession.isOpen() && event.actionMasked == MotionEvent.ACTION_SCROLL) {
+            desktopScrollCount++
+            publishNativeCtrl(nativeCtrlKeys != 0 || nativeControlPressed(event))
+        }
         val hover = normalizeTouchpadHover(event)
         TouchpadDiagnostics.record(event, "generic") { if (hover == null) "ORIGINAL" else "NORMALIZED_HOVER" }
         if (isVirtualMouseFinger(event) && Log.isLoggable("RustDeskTouchpad", Log.DEBUG)) {
@@ -485,22 +567,50 @@ class MainActivity : FlutterActivity() {
                         ?.getLocationOnScreen(position)
                 }
             },
-            emit = { phase, args -> channel.invokeMethod("pinch_$phase", args) }
+            emit = { phase, args ->
+                if (desktopInputSession.isOpen()) {
+                    if (phase == "begin") desktopPinchCount++
+                    channel.invokeMethod("pinch_$phase", args +
+                        ("generation" to desktopInputSession.generation()))
+                }
+            }
         )
         touchpadPinches = dispatcher
         channel.setMethodCallHandler { call, result ->
+            val owner = ((call.arguments as? Map<*, *>)?.get("generation") as? Number)
+                ?.toLong() ?: 0L
             when (call.method) {
-                "set_active" -> {
-                    dispatcher.setActive(call.arguments == true)
-                    channel.invokeMethod("ctrl_state", lastNativeCtrl)
-                    result.success(null)
+                "begin_input_session" -> {
+                    val previous = desktopInputSession.generation()
+                    if (!desktopInputSession.begin(owner)) {
+                        result.success(desktopInputSnapshot(false))
+                    } else {
+                        if (previous != owner) resetNativeDesktopInput()
+                        result.success(applyDesktopInputState())
+                    }
                 }
-                "keyboard_capture_supported" -> result.success(keyboardCaptureMethod != null)
-                "set_keyboard_capture" -> {
-                    keyboardCaptureGate.setRequested(call.arguments == true)
-                    keyboardCaptureGate.setFocused(hasWindowFocus())
-                    result.success(updateKeyboardCapture())
+                "configure_input_session" -> {
+                    val revision = call.argument<Number>("revision")?.toLong() ?: 0L
+                    if (desktopInputSession.configure(owner, revision,
+                            call.argument<Boolean>("gestures") == true,
+                            call.argument<Boolean>("capture") == true,
+                            call.argument<Boolean>("focus") == true)) {
+                        result.success(applyDesktopInputState())
+                    } else {
+                        result.success(desktopInputSnapshot(false))
+                    }
                 }
+                "end_input_session" -> {
+                    if (desktopInputSession.end(owner)) {
+                        applyDesktopInputState()
+                        resetNativeDesktopInput()
+                        result.success(true)
+                    } else {
+                        result.success(false)
+                    }
+                }
+                "input_snapshot" -> result.success(desktopInputSnapshot(
+                    desktopInputSession.isOpen() && desktopInputSession.generation() == owner))
                 else -> result.notImplemented()
             }
         }
@@ -508,18 +618,17 @@ class MainActivity : FlutterActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        keyboardCaptureGate.setFocused(hasFocus)
-        updateKeyboardCapture()
         if (!hasFocus) {
             nativeCtrlKeys = 0
             publishNativeCtrl(false)
-            touchpadPinches?.cancelAll()
         }
+        applyDesktopInputState()
     }
 
     override fun onDestroy() {
-        keyboardCaptureGate.setRequested(false)
-        updateKeyboardCapture()
+        desktopInputSession.end(desktopInputSession.generation())
+        desktopResumed = false
+        applyDesktopInputState()
         touchpadPinches?.setActive(false)
         touchpadPinches = null
         desktopGesturesChannel = null

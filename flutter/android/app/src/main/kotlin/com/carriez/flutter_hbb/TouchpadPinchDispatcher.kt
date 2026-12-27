@@ -29,6 +29,13 @@ internal class TouchpadPinchDispatcher(
     var lastRoute = "PINCH"
         private set
 
+    fun resetForSession() {
+        // A new page cannot inherit a cancelled tail from the previous page.
+        enabled = false
+        gestures.clear()
+        lastRoute = "PINCH"
+    }
+
     fun setActive(active: Boolean) {
         enabled = active
         if (!active) cancelAll()

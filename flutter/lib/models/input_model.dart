@@ -438,6 +438,16 @@ class InputModel {
   bool _trackpadSawModifier = false;
   // Optional native Ctrl state survives a Flutter FocusNode change.
   bool nativeDesktopControl = false;
+  int _androidDesktopScrollSignals = 0;
+  int _androidDesktopPanStarts = 0;
+  Map<String, int> get androidDesktopInputCounters => {
+        'scrollSignals': _androidDesktopScrollSignals,
+        'panStarts': _androidDesktopPanStarts,
+      };
+  void resetAndroidDesktopInputCounters() {
+    _androidDesktopScrollSignals = 0;
+    _androidDesktopPanStarts = 0;
+  }
   bool _desktopKeyboardCaptureTracking = false;
   // Only USB HID identities of currently held keys, in memory, never text/logs.
   final _desktopCapturedMapKeys = DesktopCapturedKeys();
@@ -1818,6 +1828,7 @@ class InputModel {
   }
 
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
+    if (isAndroid) _androidDesktopPanStarts++;
     _lastScale = 1.0;
     _trackpadSawModifier = false;
     _trackpadScaleSent = false;
@@ -2233,6 +2244,7 @@ class InputModel {
   /// scroll deltas that are independent of cursor position. Games and 3D applications
   /// handle scroll events the same way regardless of mouse mode.
   void onPointerSignalImage(PointerSignalEvent e) {
+    if (isAndroid && e is PointerScrollEvent) _androidDesktopScrollSignals++;
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
